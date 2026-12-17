@@ -111,14 +111,14 @@ function parseInstallationSystems(result) {
   const body = result && result.body;
   const installations = body && Array.isArray(body.D) ? body.D : [];
   return installations
-    .map((installation, index) => {
+    .map((installation) => {
       const gateway = installation && installation.GI;
       const home = installation && installation.HD;
       const gatewayId = String((gateway && gateway.GMI) || '');
       if (!gatewayId) return null;
       return {
         gatewayId,
-        name: String((home && home.HN) || (gateway && gateway.GSN) || `Heating system ${index + 1}`),
+        name: typeof home?.HN === 'string' ? home.HN.trim() : null,
         serialNumber: gateway && gateway.GSN ? String(gateway.GSN) : null,
       };
     })
@@ -130,8 +130,10 @@ function parseHomeName(result) {
   const payload = result.body.D;
   const home = Array.isArray(payload) ? payload[0] : payload;
   if (!home || typeof home !== 'object') return null;
-  const name = home.HN || (home.HD && home.HD.HN) || home.name;
-  return typeof name === 'string' && name.trim() ? name.trim() : null;
+  for (const name of [home.H?.HN, home.HN, home.HD?.HN, home.name]) {
+    if (typeof name === 'string' && name.trim()) return name.trim();
+  }
+  return null;
 }
 
 async function listSystems(providerSession) {
@@ -149,7 +151,8 @@ async function listSystems(providerSession) {
       for (const installation of parseInstallationSystems(installationsResult)) {
         const existing = byGatewayId.get(installation.gatewayId);
         if (existing) {
-          byGatewayId.set(installation.gatewayId, { ...existing, ...installation });
+          existing.name = installation.name || existing.name;
+          existing.serialNumber = installation.serialNumber || existing.serialNumber;
         }
       }
     }
@@ -157,22 +160,21 @@ async function listSystems(providerSession) {
     console.warn('[api][systems] installation lookup failed', err && err.message ? err.message : err);
   }
 
-  const homeResults = await Promise.allSettled(
-    Array.from(byGatewayId.keys()).map(async (gatewayId) => ({
-      gatewayId,
-      result: await getHome(providerSession, gatewayId),
-    }))
-  );
-  for (const homeResult of homeResults) {
-    if (homeResult.status !== 'fulfilled') continue;
-    const { gatewayId, result } = homeResult.value;
-    const homeName = parseHomeName(result);
-    if (!homeName) continue;
-    const existing = byGatewayId.get(gatewayId);
-    byGatewayId.set(gatewayId, { ...existing, name: homeName });
-  }
+  const systems = Array.from(byGatewayId.values());
+  await resolveHomeNames(providerSession, systems);
+  return systems;
+}
 
-  return Array.from(byGatewayId.values());
+// Older sessions cached gateway labels before we understood GetHome's D.H.HN.
+// Only retry unresolved gateways, keeping the cached label on provider failures.
+async function resolveHomeNames(providerSession, systems) {
+  await Promise.allSettled(systems.filter((system) => !system.homeNameResolved).map(async (system) => {
+    const name = parseHomeName(await getHome(providerSession, system.gatewayId));
+    if (name) {
+      system.name = name;
+      system.homeNameResolved = true;
+    }
+  }));
 }
 
 function parseDevices(providerResponse) {
@@ -715,11 +717,26 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathOnly === '/systems') {
       const auth = requireSession(req, res);
       if (!auth) return;
-      const systems = auth.session.providerSession.systems;
+      let provider = auth.session.providerSession;
+      if (provider.systems.some((system) => !system.homeNameResolved)) {
+        await resolveHomeNames(provider, provider.systems);
+        // A different tab may have switched gateways or signed out during the lookup.
+        const current = requireSession(req, res);
+        if (!current) return;
+        const names = new Map(provider.systems.filter((s) => s.homeNameResolved).map((s) => [s.gatewayId, s.name]));
+        provider = current.session.providerSession;
+        for (const system of provider.systems) {
+          if (!system.homeNameResolved && names.has(system.gatewayId)) {
+            system.name = names.get(system.gatewayId);
+            system.homeNameResolved = true;
+          }
+        }
+        saveSession(auth.token, provider);
+      }
       sendJson(res, 200, {
         ok: true,
-        systems,
-        selectedGatewayId: auth.session.providerSession.gatewayId,
+        systems: provider.systems,
+        selectedGatewayId: provider.gatewayId,
       });
       return;
     }

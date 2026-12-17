@@ -22,8 +22,18 @@ test('session survives restart, uses unique request IDs and handles provider exp
       assert.equal(req.headers['session-id'], '42');
       res.statusCode = refreshStatus;
     }
+    if (req.url === '/GetInstallations') {
+      res.end(JSON.stringify({ D: [{ GI: { GMI: 123, GSN: 'serial' }, HD: {} }] }));
+      return;
+    }
+    if (req.url.startsWith('/GetHome?')) {
+      const first = req.url.endsWith('=123') && routes.filter((route) => route === req.url).length === 1;
+      const HN = req.url.endsWith('=123') ? '  Cottage  ' : 'Town house';
+      res.end(JSON.stringify({ D: first ? {} : { H: { HN, HA1: 'private address' } } }));
+      return;
+    }
     res.end(JSON.stringify(req.url === '/LoginRequest'
-      ? { RI: '1', D: { JT: 'mock-provider-secret', SI: 42, GD: [{ GMI: 123 }] } }
+      ? { RI: '1', D: { JT: 'mock-provider-secret', SI: 42, GD: [{ GMI: 123, LI: 'Original label' }, { GMI: 456 }] } }
       : { D: true }));
   });
   const ws = new WebSocketServer({ server: provider });
@@ -73,7 +83,10 @@ test('session survives restart, uses unique request IDs and handles provider exp
   }
   await start();
   const credentials = { email: 'test@example.org', password: 'test-only' };
-  token = (await request('/auth/login', credentials)).appSessionToken;
+  const login = await request('/auth/login', credentials);
+  token = login.appSessionToken;
+  assert.deepEqual(login.systems.map((s) => s.name), ['Original label', 'Town house']);
+  assert.equal(login.systems[0].serialNumber, 'serial');
   assert.ok(token);
   assert.equal((await request('/systems/select', { gatewayId: '123' })).ok, true);
   assert.equal((await request('/devices')).devices[0].name, 'Kitchen');
@@ -82,11 +95,15 @@ test('session survives restart, uses unique request IDs and handles provider exp
   assert.equal(bytes.includes(token), false);
   assert.equal(bytes.includes('mock-provider-secret'), false);
   await start();
-  assert.equal((await request('/systems')).selectedGatewayId, '123');
+  const restored = await request('/systems');
+  assert.equal(restored.selectedGatewayId, '123');
+  assert.deepEqual(restored.systems.map((s) => s.name), ['Cottage', 'Town house']);
+  assert.equal(JSON.stringify(restored).includes('private address'), false);
+  assert.deepEqual(await request('/systems'), restored);
   const [, state] = await Promise.all([request('/devices'), request('/state')]);
   assert.equal(state.stateByDeviceId[1].currentTemp, 19.5);
   assert.deepEqual(ids.sort(), ['42-1', '42-2', '42-3', '42-4', '42-5', '42-6']);
-  assert.deepEqual(routes, ['/LoginRequest', '/GetInstallations', '/GetHome?GatewayMACID=123']);
+  assert.deepEqual(routes, ['/LoginRequest', '/GetInstallations', '/GetHome?GatewayMACID=123', '/GetHome?GatewayMACID=456', '/GetHome?GatewayMACID=123']);
   assert.equal((await request('/auth/refresh', {})).status, 200);
   refreshStatus = 503;
   assert.equal((await request('/auth/refresh', {})).status, 502);
