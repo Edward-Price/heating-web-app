@@ -1,30 +1,71 @@
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const Database = require('better-sqlite3');
 
-const sessions = new Map();
+const file = process.env.SESSION_DB_PATH || path.resolve(__dirname, '../../data/sessions.sqlite');
+fs.mkdirSync(path.dirname(file), { recursive: true });
+const db = new Database(file);
+const idleLimit = 30 * 86400000;
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, data BLOB NOT NULL, sequence INTEGER DEFAULT 0, updated INTEGER NOT NULL
+  )
+`);
+const purge = db.prepare('DELETE FROM sessions WHERE updated < ?');
+purge.run(Date.now() - idleLimit);
+
+function sessionId(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+// Only the browser holds the random key needed to recover the provider credentials.
+function encrypt(token, session) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(token, 'hex'), iv);
+  const { token: bearer, sessionId, systems, gatewayId, userId } = session;
+  const data = JSON.stringify({ token: bearer, sessionId, systems, gatewayId, userId });
+  return Buffer.concat([iv, cipher.update(data), cipher.final(), cipher.getAuthTag()]);
+}
 
 function createSession(providerSession) {
-  const token = crypto.randomBytes(24).toString('hex');
-  sessions.set(token, {
-    providerSession,
-    seqState: { sequence: 0 },
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-  });
+  const token = crypto.randomBytes(32).toString('hex');
+  purge.run(Date.now() - idleLimit);
+  db.prepare('INSERT INTO sessions (id, data, updated) VALUES (?, ?, ?)')
+    .run(sessionId(token), encrypt(token, providerSession), Date.now());
   return token;
 }
 
+function saveSession(token, providerSession) {
+  db.prepare('UPDATE sessions SET data = ? WHERE id = ?')
+    .run(encrypt(token, providerSession), sessionId(token));
+}
+
 function getSession(token) {
-  if (!token || typeof token !== 'string') {
-    return null;
-  }
-  return sessions.get(token) || null;
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return null;
+  const id = sessionId(token);
+  const row = db.prepare('SELECT data FROM sessions WHERE id = ? AND updated >= ?')
+    .get(id, Date.now() - idleLimit);
+  if (!row) return null;
+  const { data } = row;
+  const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(token, 'hex'), data.subarray(0, 12));
+  decipher.setAuthTag(data.subarray(-16));
+  const providerSession = JSON.parse(Buffer.concat([decipher.update(data.subarray(12, -16)), decipher.final()]).toString());
+  return {
+    providerSession,
+    seqState: {
+      queueKey: id,
+      next() {
+        const result = db.prepare('UPDATE sessions SET sequence = sequence + 1 WHERE id = ? RETURNING sequence').get(id);
+        if (!result) throw new Error('Session ended');
+        return result.sequence;
+      },
+    },
+  };
 }
 
 function deleteSession(token) {
-  if (!token || typeof token !== 'string') {
-    return;
-  }
-  sessions.delete(token);
+  if (token) db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId(token));
 }
 
 function extractTokenFromRequest(req) {
@@ -52,19 +93,20 @@ function sanitizeProviderLogin(raw) {
 function touchSession(token) {
   const session = getSession(token);
   if (session) {
-    session.updatedAt = Date.now();
+    db.prepare('UPDATE sessions SET updated = ? WHERE id = ?').run(Date.now(), sessionId(token));
   }
   return session;
 }
 
 function stats() {
   return {
-    sessionsInMemory: sessions.size,
+    activeSessions: db.prepare('SELECT count(*) AS n FROM sessions WHERE updated >= ?').get(Date.now() - idleLimit).n,
   };
 }
 
 module.exports = {
   createSession,
+  saveSession,
   getSession,
   deleteSession,
   extractTokenFromRequest,

@@ -150,6 +150,8 @@ export default function HomeScreen({
   setTargetDraft,
   setSelectedZoneId,
   status,
+  notice,
+  scheduleUnavailable,
   writeTarget,
   renderBottomNav,
   dialPointerIdRef,
@@ -207,7 +209,8 @@ export default function HomeScreen({
   const hasChange = dialTarget !== null && Math.abs(targetDraft - dialTarget) >= 0.01;
   const isSetting = status.toLowerCase().includes('setting');
   const anyHeating = zones.some((zone) => Boolean(zoneState(stateByDeviceId, zone.id).heatingOn));
-  const hotWaterOn = hotWater ? Boolean(zoneState(stateByDeviceId, hotWater.id).hotWaterOn) : false;
+  const hotWaterOn = hotWater ? zoneState(stateByDeviceId, hotWater.id).hotWaterOn : undefined;
+  const missingState = zones.some((zone) => !Number.isFinite(zoneState(stateByDeviceId, zone.id).currentTemp));
   const nextChange = dialZone ? getNextScheduleChange(scheduleWeekByZone[String(dialZone.id)]) : null;
   const scheduleLoaded = dialZone ? Boolean(scheduleWeekByZone[String(dialZone.id)]) : false;
   const zoneCountLabel = `${zones.length} ${zones.length === 1 ? 'zone' : 'zones'}`;
@@ -255,7 +258,7 @@ export default function HomeScreen({
         >
           <ScreenHeader
             title={systemName}
-            subtitle={isDashboardLoading ? 'Loading…' : `${zoneCountLabel} · ${anyHeating ? 'Heating active' : 'Idle'}`}
+            subtitle={isDashboardLoading ? 'Loading…' : `${zoneCountLabel} · ${anyHeating ? 'Heating active' : missingState ? 'Awaiting readings' : 'Idle'}`}
             onOpenMenu={() => setMenuOpen(true)}
             right={
               <div className="flex shrink-0 items-center gap-1.5 rounded-full bg-white/80 px-3 py-1.5 text-xs font-medium text-muted shadow-sm dark:bg-slate-800">
@@ -269,6 +272,7 @@ export default function HomeScreen({
             {formatRefreshAge(lastRefreshedAt, now)}
           </p>
 
+          {notice ? <p role="status" className="text-sm text-amber-700 dark:text-amber-300">{notice}</p> : null}
           {status ? (
             <div className="grid justify-items-start gap-2">
               <p role={isErrorStatus ? 'alert' : 'status'} className={`text-sm ${isErrorStatus ? 'text-rose-600' : 'text-muted'}`}>{status}</p>
@@ -363,9 +367,9 @@ export default function HomeScreen({
                       </span>
                       <span className="block truncate text-sm font-medium text-foreground">{hotWater.name || 'Hot Water'}</span>
                     </div>
-                    <div className="mt-2 text-2xl font-bold tracking-tight text-foreground">{hotWaterOn ? 'On' : 'Off'}</div>
+                    <div className="mt-2 text-2xl font-bold tracking-tight text-foreground">{hotWaterOn == null ? '—' : hotWaterOn ? 'On' : 'Off'}</div>
                     <div className={`mt-1 text-sm font-medium ${hotWaterOn ? 'text-orange-500' : 'text-muted'}`}>
-                      {hotWaterOn ? 'Heating' : 'Idle'}
+                      {hotWaterOn == null ? 'Updating…' : hotWaterOn ? 'Heating' : 'Idle'}
                     </div>
                   </div>
                 ) : null}
@@ -387,7 +391,7 @@ export default function HomeScreen({
                 </SectionCard>
               ) : null}
 
-              {hotWater ? (
+              {hotWater && hotWaterOn != null ? (
                 <SectionCard className="grid gap-3">
                   <div className="flex items-center gap-3">
                     <IconBadge icon={Droplet} />
@@ -432,7 +436,9 @@ export default function HomeScreen({
                 </SectionCard>
               ) : null}
 
-              {dialZone && (nextChange || !scheduleLoaded) ? (
+              {dialZone && scheduleUnavailable[dialZone.id] ? (
+                <p className="text-sm text-muted">Schedule unavailable. Retrying…</p>
+              ) : dialZone && (nextChange || !scheduleLoaded) ? (
                 <SectionCard className="flex items-center gap-3">
                   <IconBadge icon={CalendarClock} />
                   <div className="min-w-0 flex-1">

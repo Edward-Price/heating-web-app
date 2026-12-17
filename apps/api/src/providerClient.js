@@ -10,13 +10,14 @@ function md5Hex(input) {
   return crypto.createHash('md5').update(input).digest('hex').toLowerCase();
 }
 
-async function httpJson({ method, url, headers, body }) {
+async function httpJson({ method, url, headers, body, timeoutMs = 10000 }) {
   if (typeof fetch === 'undefined') {
     throw new Error('Global fetch is unavailable. Use Node 20 as required by .nvmrc');
   }
 
   const response = await fetch(url, {
     method,
+    signal: AbortSignal.timeout(timeoutMs),
     headers: headers || {},
     body,
   });
@@ -112,8 +113,20 @@ function selectGateway(providerSession, gatewayId) {
 }
 
 function nextMessageId(providerSession, state) {
-  state.sequence += 1;
-  return `${providerSession.sessionId}-${state.sequence}`;
+  const sequence = state.next ? state.next() : ++state.sequence;
+  return `${providerSession.sessionId}-${sequence}`;
+}
+
+function refreshSession(providerSession) {
+  return httpJson({
+    method: 'POST',
+    url: `${REST_BASE}/SessionRefresh`,
+    headers: {
+      Authorization: `Bearer ${providerSession.token}`,
+      'Session-id': providerSession.sessionId,
+      'Request-id': '1',
+    },
+  });
 }
 
 async function checkGatewayConnected(providerSession) {
@@ -122,6 +135,7 @@ async function checkGatewayConnected(providerSession) {
     const result = await httpJson({
       method: 'GET',
       url,
+      timeoutMs: 2500,
       headers: {
         Accept: '*/*',
         'Content-Type': 'application/json',
@@ -145,12 +159,14 @@ function buildPacket({ providerSession, SI, HI, payload, useStringGmi, omitPaylo
   return [header, payload];
 }
 
-const requestQueues = new WeakMap();
+const requestQueues = new Map();
 
 function sendProviderRequest(providerSession, state, options) {
   // Each operation opens its own socket. Keep requests on a provider session from
   // overlapping, including dashboard, schedule and user-triggered requests.
-  const previous = requestQueues.get(providerSession) || Promise.resolve();
+  // SQLite restores a separate object per HTTP request. Use the stable session hash.
+  const queueKey = state.queueKey || providerSession;
+  const previous = requestQueues.get(queueKey) || Promise.resolve();
   // Capture the selected system now so queued work cannot switch to another gateway.
   const requestSession = { ...providerSession };
   const pending = previous.catch(() => {}).then(async () => {
@@ -158,15 +174,15 @@ function sendProviderRequest(providerSession, state, options) {
       // The official app sends a clock/keepalive tick during its refresh burst.
       // Prepare the gateway before reads, including after a period of inactivity.
       const ready = await sendProviderRequestNow(requestSession, state, {
-        SI: 103, HI: 2, payload: [Math.floor(Date.now() / 1000)],
+        SI: 103, HI: 2, payload: [Math.floor(Date.now() / 1000)], timeoutMs: 5000,
       });
       if (ready && ready.E) return ready;
     }
     return sendProviderRequestNow(requestSession, state, options);
   });
-  requestQueues.set(providerSession, pending);
+  requestQueues.set(queueKey, pending);
   return pending.finally(() => {
-    if (requestQueues.get(providerSession) === pending) requestQueues.delete(providerSession);
+    if (requestQueues.get(queueKey) === pending) requestQueues.delete(queueKey);
   });
 }
 
@@ -174,7 +190,6 @@ async function sendProviderRequestNow(providerSession, state, { SI, HI, payload,
   if (!providerSession.gatewayId) {
     throw new Error('No heating system selected');
   }
-  await checkGatewayConnected(providerSession);
   const canOmitPayload = Array.isArray(payload) && payload.length === 0;
 
   const variants = [
@@ -188,53 +203,52 @@ async function sendProviderRequestNow(providerSession, state, { SI, HI, payload,
 
   let lastErr = null;
   let lastErrorResponse = null;
-  for (let round = 0; round < 2; round += 1) {
-    for (const variant of variants) {
-      const request = {
-        V: '1.0',
-        DTS: Math.floor(Date.now() / 1000),
-        I: nextMessageId(providerSession, state),
-        M: 'Request',
-        P: buildPacket({
-          providerSession,
-          SI,
-          HI,
-          payload,
-          useStringGmi: variant.useStringGmi,
-          omitPayload: variant.omitPayload,
-        }),
-      };
+  // Try alternate packet formats on explicit rejections, with one shared time budget.
+  const deadline = Date.now() + timeoutMs;
+  for (const variant of variants) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const request = {
+      V: '1.0',
+      DTS: Math.floor(Date.now() / 1000),
+      I: nextMessageId(providerSession, state),
+      M: 'Request',
+      P: buildPacket({
+        providerSession,
+        SI,
+        HI,
+        payload,
+        useStringGmi: variant.useStringGmi,
+        omitPayload: variant.omitPayload,
+      }),
+    };
 
-      try {
-        const response = await wsRequest({
-          wsUrl: WS_URL,
-          subprotocol: WS_PROTOCOL,
-          headers: {
-            Authorization: `Bearer ${providerSession.token}`,
-            'Session-id': providerSession.sessionId,
-            'Request-id': '1',
-          },
-          request,
-          timeoutMs,
-        });
-        if (response && response.E) {
-          lastErrorResponse = response;
-          continue;
-        }
-        return response;
-      } catch (err) {
-        lastErr = err;
-        const msg = err && err.message ? err.message : String(err);
-        const is708 = msg.includes('reason=708');
-        const isTimeout = msg.includes('WS request timeout');
-        const isEarlyClose = msg.includes('WS closed before response');
-        if (!is708 && !isTimeout && !isEarlyClose) {
-          throw err;
-        }
+    try {
+      const response = await wsRequest({
+        wsUrl: WS_URL,
+        subprotocol: WS_PROTOCOL,
+        headers: {
+          Authorization: `Bearer ${providerSession.token}`,
+          'Session-id': providerSession.sessionId,
+          'Request-id': '1',
+        },
+        request,
+        timeoutMs: remaining,
+      });
+      if (response && response.E) {
+        lastErrorResponse = response;
+        continue;
       }
+      return response;
+    } catch (err) {
+      lastErr = err;
+      const msg = err && err.message ? err.message : String(err);
+      const is708 = msg.includes('reason=708');
+      const isTimeout = msg.includes('WS request timeout');
+      const isEarlyClose = msg.includes('WS closed before response');
+      if (isTimeout || (!is708 && !isEarlyClose)) throw err;
+      if (is708 && variant === variants[0]) await checkGatewayConnected(providerSession);
     }
-    await checkGatewayConnected(providerSession);
-    await new Promise((resolve) => setTimeout(resolve, 160));
   }
 
   if (lastErrorResponse) return lastErrorResponse;
@@ -289,25 +303,12 @@ async function setHotWaterBoost(providerSession, state, deviceId, minutes) {
 }
 
 async function getZoneSchedule(providerSession, state, zoneIdOrIndex) {
-  const n = Number(zoneIdOrIndex);
-  const primary = Number.isFinite(n) ? n : 1;
-  const fallbacks = Array.from(new Set([primary, 1, 2]));
-  let lastErr = null;
-
-  for (const idx of fallbacks) {
-    try {
-      return await sendProviderRequest(providerSession, state, {
-        SI: 17,
-        HI: 22,
-        payload: [idx],
-        timeoutMs: 18000,
-      });
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-
-  throw lastErr || new Error('Provider schedule read failed');
+  // A timeout must never substitute a different zone's schedule.
+  return sendProviderRequest(providerSession, state, {
+    SI: 17,
+    HI: 22,
+    payload: [Number(zoneIdOrIndex)],
+  });
 }
 
 async function setZoneSchedule(providerSession, state, schedulePayload) {
@@ -330,6 +331,7 @@ async function timeTick(providerSession, state) {
 async function getInstallations(providerSession) {
   return httpJson({
     method: 'GET',
+    timeoutMs: 3000,
     url: `${REST_BASE}/GetInstallations`,
     headers: {
       Accept: '*/*',
@@ -358,6 +360,7 @@ async function getUserInformation(providerSession) {
 async function getHome(providerSession, gatewayId) {
   return httpJson({
     method: 'GET',
+    timeoutMs: 3000,
     url: `${REST_BASE}/GetHome?GatewayMACID=${encodeURIComponent(gatewayId)}`,
     headers: {
       Accept: '*/*',
@@ -385,6 +388,7 @@ async function getUserList(providerSession) {
 
 module.exports = {
   login,
+  refreshSession,
   selectGateway,
   getDevices,
   getState,

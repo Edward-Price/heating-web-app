@@ -1,3 +1,4 @@
+import { clearDashboardCache, useDashboard } from './lib/useDashboard';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, CalendarDays, House } from 'lucide-react';
 import { Button } from './components/ui/button';
@@ -46,9 +47,6 @@ export default function App() {
   const [systems, setSystems] = useState([]);
   const [selectedSystemId, setSelectedSystemId] = useState(null);
   const [systemsLoading, setSystemsLoading] = useState(false);
-  const [devices, setDevices] = useState([]);
-  const [stateByDeviceId, setStateByDeviceId] = useState({});
-  const [lastRefreshedAt, setLastRefreshedAt] = useState(null);
   const [boosts, setBoosts] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('heating-water-boosts') || '{}');
@@ -76,16 +74,16 @@ export default function App() {
   const [statsSeriesByZone, setStatsSeriesByZone] = useState({});
   const [statsLoadingByZone, setStatsLoadingByZone] = useState({});
   const [statsHoverByZone, setStatsHoverByZone] = useState({});
-  const [connectionState, setConnectionState] = useState('disconnected');
   const [pullDistance, setPullDistance] = useState(0);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [statsPullDistance, setStatsPullDistance] = useState(0);
   const [isStatsRefreshing, setIsStatsRefreshing] = useState(false);
   const [layoutDebug, setLayoutDebug] = useState(null);
   const [layoutCopyStatus, setLayoutCopyStatus] = useState('');
-  const isLoadingRef = useRef(false);
-  const isSystemsLoadingRef = useRef(false);
-  const homeScheduleRequestedRef = useRef(new Set());
+  const currentToken = useRef(sessionToken);
+  const [systemsAttempt, setSystemsAttempt] = useState(0);
+  const [scheduleRefresh, setScheduleRefresh] = useState(0);
+  const [scheduleUnavailable, setScheduleUnavailable] = useState({});
   const dialPointerIdRef = useRef(null);
   const scheduleScrollerRef = useRef(null);
   const contentRef = useRef(null);
@@ -94,8 +92,12 @@ export default function App() {
   const statsPullStartYRef = useRef(null);
 
   const clearClientSession = useCallback((message = 'Session expired. Please sign in again.') => {
+    currentToken.current = '';
+    clearDashboardCache();
     setSessionToken('');
     localStorage.removeItem(STORAGE_KEY);
+    setActiveTab('home');
+    setSystemsAttempt(0);
     setSelectedZoneId(null);
     setSystems([]);
     setSelectedSystemId(null);
@@ -103,13 +105,9 @@ export default function App() {
     setScheduleZoneId(null);
     setScheduleDayIndex(null);
     setMenuOpen(false);
-    setDevices([]);
-    setStateByDeviceId({});
-    setLastRefreshedAt(null);
     setScheduleByZone({});
     setSavedScheduleByZone({});
     setHomeScheduleByZone({});
-    homeScheduleRequestedRef.current.clear();
     setScheduleIdByZone({});
     setScheduleLoadingByZone({});
     setScheduleSavingByZone({});
@@ -118,7 +116,6 @@ export default function App() {
     setStatsSeriesByZone({});
     setStatsLoadingByZone({});
     setStatsHoverByZone({});
-    setConnectionState('disconnected');
     setStatus(message);
   }, []);
 
@@ -127,117 +124,54 @@ export default function App() {
     'Content-Type': 'application/json'
   }), [sessionToken]);
 
-  const apiGet = useCallback(async (path, tokenOverride) => {
-    const token = typeof tokenOverride === 'string' ? tokenOverride : sessionToken;
+  const request = useCallback(async (method, path, body) => {
     const res = await fetch(`${API_BASE}${path}`, {
-      headers: {
-        'X-Session-Token': token,
-        'Content-Type': 'application/json'
-      }
+      method,
+      headers: authHeaders(),
+      signal: AbortSignal.timeout(path === '/systems' || path === '/auth/refresh' ? 18000 : 60000),
+      body: method === 'GET' ? undefined : JSON.stringify(body || {}),
     });
+    if (sessionToken !== currentToken.current) throw new Error('Unauthorized');
     return readApiResponse(res, clearClientSession);
-  }, [clearClientSession, sessionToken]);
+  }, [authHeaders, clearClientSession, sessionToken]);
 
-  const apiPost = useCallback(async (path, body, tokenOverride) => {
-    const token = typeof tokenOverride === 'string' ? tokenOverride : sessionToken;
-    const res = await fetch(`${API_BASE}${path}`, {
-      method: 'POST',
-      headers: {
-        'X-Session-Token': token,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body || {})
-    });
-    return readApiResponse(res, clearClientSession);
-  }, [clearClientSession, sessionToken]);
+  const apiGet = useCallback((path) => request('GET', path), [request]);
+  const apiPost = useCallback((path, body) => request('POST', path, body), [request]);
+  const apiPut = useCallback((path, body) => request('PUT', path, body), [request]);
 
-  const apiPut = useCallback(async (path, body, tokenOverride) => {
-    const token = typeof tokenOverride === 'string' ? tokenOverride : sessionToken;
-    const res = await fetch(`${API_BASE}${path}`, {
-      method: 'PUT',
-      headers: {
-        'X-Session-Token': token,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body || {})
-    });
-    return readApiResponse(res, clearClientSession);
-  }, [clearClientSession, sessionToken]);
+  const { devices, stateByDeviceId, connectionState, notice, lastRefreshedAt, loadDashboard } =
+    useDashboard(selectedSystemId, apiGet);
 
-  const loadDashboard = useCallback(async (tokenOverride) => {
-    if (isLoadingRef.current) {
-      return;
-    }
-    isLoadingRef.current = true;
-    try {
-      setConnectionState('loading');
-      setStatus('');
-      const devicesResult = await apiGet('/devices', tokenOverride);
-      const fetchedDevices = Array.isArray(devicesResult.devices) ? devicesResult.devices : [];
-
-      setDevices((prev) => {
-        if (fetchedDevices.length === 0 && prev.length > 0) {
-          return prev;
-        }
-        return fetchedDevices;
-      });
-
-      // Display the rooms as soon as they arrive, even if live state is delayed or fails.
-      const stateResult = await apiGet('/state', tokenOverride);
-      const fetchedState =
-        stateResult && typeof stateResult.stateByDeviceId === 'object' && stateResult.stateByDeviceId
-          ? stateResult.stateByDeviceId
-          : {};
-      setStateByDeviceId((prev) => {
-        const fetchedKeys = Object.keys(fetchedState);
-        if (fetchedKeys.length === 0 && Object.keys(prev).length > 0) {
-          return prev;
-        }
-        return fetchedState;
-      });
-
-      if (Object.keys(fetchedState).length > 0) setLastRefreshedAt(Date.now());
-      setConnectionState('connected');
-      setStatus((prev) => {
-        if (prev.startsWith('Load failed:')) return '';
-        return prev && !prev.toLowerCase().includes('failed') && !prev.toLowerCase().includes('error') ? '' : prev;
-      });
-    } catch (err) {
-      if (err && err.message === 'Unauthorized') {
-        return;
-      }
-      setConnectionState('error');
-      setStatus(`Load failed: ${String(err.message || err)}`);
-    } finally {
-      isLoadingRef.current = false;
-    }
-  }, [apiGet]);
-
-  const loadSystems = useCallback(async (tokenOverride) => {
-    if (isSystemsLoadingRef.current) return;
-    isSystemsLoadingRef.current = true;
+  const loadSystems = useCallback(() => setSystemsAttempt((n) => n + 1), []);
+  useEffect(() => {
+    if (!sessionToken || systems.length) return;
+    let stopped = false;
+    let timer;
     setSystemsLoading(true);
-    try {
-      setStatus('Loading heating systems...');
-      const result = await apiGet('/systems', tokenOverride);
-      const fetchedSystems = Array.isArray(result.systems) ? result.systems : [];
-      setSystems(fetchedSystems);
-      const selectedId = result.selectedGatewayId ? String(result.selectedGatewayId) : null;
-      setSelectedSystemId(selectedId);
-      if (selectedId) {
-        await loadDashboard(tokenOverride);
-      } else {
-        setStatus(fetchedSystems.length ? 'Choose a heating system.' : 'No heating systems were found for this account.');
-      }
-    } catch (err) {
-      if (err && err.message !== 'Unauthorized') {
-        setStatus(`System load failed: ${String(err.message || err)}`);
-      }
-    } finally {
-      setSystemsLoading(false);
-      isSystemsLoadingRef.current = false;
-    }
-  }, [apiGet, loadDashboard]);
+    setStatus('Loading heating systems...');
+    const start = setTimeout(() => {
+      apiGet('/systems').then((result) => {
+        if (stopped) return;
+        const fetched = result.systems || [];
+        if (!fetched.length) throw new Error('No heating systems found.');
+        setSystems(fetched);
+        setSelectedSystemId(result.selectedGatewayId ? String(result.selectedGatewayId) : null);
+        setStatus(result.selectedGatewayId ? '' : 'Choose a heating system.');
+      }).catch((err) => {
+        if (stopped || err.message === 'Unauthorized') return;
+        setStatus('System load failed. Retrying…');
+        timer = setTimeout(loadSystems, Math.min(3000 * 2 ** systemsAttempt, 60000));
+      }).finally(() => {
+        if (!stopped) setSystemsLoading(false);
+      });
+    }, 0);
+    return () => {
+      stopped = true;
+      clearTimeout(start);
+      clearTimeout(timer);
+    };
+  }, [sessionToken, systems.length, systemsAttempt, apiGet, loadSystems]);
+
   const zones = useMemo(() => devices.filter((d) => d.type === 'zone'), [devices]);
   const scheduleDevices = useMemo(() => devices, [devices]);
 
@@ -345,10 +279,47 @@ export default function App() {
   }, [scheduleNotice.dismissAt]);
 
   useEffect(() => {
-    if (sessionToken) {
-      void loadSystems();
+    if (!sessionToken) return;
+    let lastRefresh = 0;
+    function renew() {
+      if (document.hidden || Date.now() - lastRefresh < 30000) return;
+      lastRefresh = Date.now();
+      // Only a confirmed 401 should end the session on a flaky connection.
+      apiPost('/auth/refresh').catch(() => {});
     }
-  }, [sessionToken, loadSystems]);
+    const start = setTimeout(renew, 0);
+    const interval = setInterval(renew, 10 * 60000);
+    document.addEventListener('visibilitychange', renew);
+    window.addEventListener('online', renew);
+    return () => {
+      clearTimeout(start);
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', renew);
+      window.removeEventListener('online', renew);
+    };
+  }, [sessionToken, apiPost]);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    let lastResume = 0;
+    function resume(event) {
+      if (document.hidden || (event.type === 'pageshow' && !event.persisted)) return;
+      if (Date.now() - lastResume < 1500) return;
+      lastResume = Date.now();
+      if (selectedSystemId) {
+        void loadDashboard();
+        setScheduleRefresh((n) => n + 1);
+      } else if (!systems.length) loadSystems();
+    }
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
+    window.addEventListener('online', resume);
+    return () => {
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
+      window.removeEventListener('online', resume);
+    };
+  }, [sessionToken, selectedSystemId, systems.length, loadSystems, loadDashboard]);
 
   useEffect(() => {
     if (!zones.length) return;
@@ -379,11 +350,15 @@ export default function App() {
       setStatus('Signing in...');
       const res = await fetch(`${API_BASE}/auth/login`, {
         method: 'POST',
+        signal: AbortSignal.timeout(20000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim(), password })
       });
       const data = await readApiResponse(res);
+      clearDashboardCache();
+      currentToken.current = data.appSessionToken;
       setSessionToken(data.appSessionToken);
+      setPassword('');
       localStorage.setItem(STORAGE_KEY, data.appSessionToken);
       setSystems(Array.isArray(data.systems) ? data.systems : []);
       setSelectedSystemId(null);
@@ -396,54 +371,49 @@ export default function App() {
   async function onLogout() {
     try {
       if (sessionToken) {
-        await fetch(`${API_BASE}/auth/logout`, { method: 'POST', headers: authHeaders() });
+        await fetch(`${API_BASE}/auth/logout`, { method: 'POST', headers: authHeaders(), signal: AbortSignal.timeout(5000) });
       }
     } catch (_err) {
       // ignore
     }
-    setSessionToken('');
     clearClientSession('Logged out.');
   }
 
   async function onSelectSystem(gatewayId) {
     const system = systems.find((item) => String(item.gatewayId) === String(gatewayId));
+    setSystemsLoading(true);
     try {
       setStatus(`Loading ${system?.name || 'heating system'}...`);
       await apiPost('/systems/select', { gatewayId: String(gatewayId) });
       setSelectedSystemId(String(gatewayId));
-      setDevices([]);
-      setStateByDeviceId({});
-      setLastRefreshedAt(null);
       setSelectedZoneId(null);
       setScheduleZoneId(null);
       setScheduleDayIndex(null);
       setScheduleByZone({});
       setSavedScheduleByZone({});
       setHomeScheduleByZone({});
-      homeScheduleRequestedRef.current.clear();
       setScheduleIdByZone({});
       setStatsConfigByZone({});
       setStatsSeriesByZone({});
       setStatsLoadingByZone({});
       setStatsHoverByZone({});
       setActiveTab('home');
-      await loadDashboard();
+      setStatus('');
     } catch (err) {
       setSelectedSystemId(null);
       setStatus(`System selection failed: ${String(err.message || err)}`);
+    } finally {
+      setSystemsLoading(false);
     }
   }
 
   function onChangeSystem() {
     setMenuOpen(false);
+    clearDashboardCache();
+    setStatsSeriesByZone({});
     setSelectedSystemId(null);
     setSelectedZoneId(null);
-    setDevices([]);
-    setStateByDeviceId({});
-    setLastRefreshedAt(null);
     setHomeScheduleByZone({});
-    homeScheduleRequestedRef.current.clear();
-    setConnectionState('disconnected');
     setActiveTab('home');
     setStatus('Choose a heating system.');
   }
@@ -473,6 +443,7 @@ export default function App() {
         return next;
       });
       await loadDashboard();
+      setStatus('');
     } catch (err) {
       setStatus(`Hot water write failed: ${String(err.message || err)}`);
     }
@@ -537,25 +508,33 @@ export default function App() {
 
   // Schedules are fetched read-only for the home screen's "next change" card, separately from the
   // schedule editor's draft state so unsaved edits never leak onto the home screen.
-  function loadHomeSchedules(force = false) {
-    for (const zone of zones) {
-      const key = String(zone.id);
-      if (!force && homeScheduleRequestedRef.current.has(key)) continue;
-      homeScheduleRequestedRef.current.add(key);
-      apiGet(`/zones/${zone.id}/schedule`)
-        .then((res) => {
-          setHomeScheduleByZone((prev) => ({ ...prev, [key]: normalizeScheduleWeekPayload(res.week) }));
-        })
-        .catch(() => {
-          homeScheduleRequestedRef.current.delete(key);
-        });
-    }
-  }
-
+  const zoneIds = connectionState === 'connected' ? zones.map((zone) => zone.id).join(',') : '';
   useEffect(() => {
-    if (activeTab !== 'home' || !selectedSystemId || !zones.length || connectionState !== 'connected') return;
-    loadHomeSchedules();
-  }, [activeTab, selectedSystemId, zones, connectionState]);
+    if (activeTab !== 'home' || !selectedSystemId || !zoneIds) return;
+    let stopped = false;
+    const timers = new Map();
+    async function readSchedule(key, attempt = 0) {
+      if (stopped || (attempt && document.hidden)) return;
+      try {
+        const res = await apiGet(`/zones/${key}/schedule`);
+        if (stopped) return;
+        if (!Array.isArray(res.week) || res.week.length !== 7) throw new Error('Missing schedule');
+        const week = normalizeScheduleWeekPayload(res.week);
+        setHomeScheduleByZone((prev) => ({ ...prev, [key]: week }));
+        setScheduleUnavailable((prev) => ({ ...prev, [key]: false }));
+      } catch (err) {
+        if (stopped || err.message === 'Unauthorized') return;
+        setScheduleUnavailable((prev) => ({ ...prev, [key]: true }));
+        timers.set(key, setTimeout(() => readSchedule(key, attempt + 1), Math.min(5000 * 2 ** attempt, 60000)));
+      }
+    }
+    setScheduleUnavailable({});
+    zoneIds.split(',').forEach((key) => readSchedule(key));
+    return () => {
+      stopped = true;
+      timers.forEach(clearTimeout);
+    };
+  }, [activeTab, selectedSystemId, zoneIds, scheduleRefresh, apiGet]);
 
   useEffect(() => {
     if (activeTab !== 'schedule' || scheduleZoneId !== null || !scheduleDevices.length) return;
@@ -847,6 +826,7 @@ export default function App() {
       const normalizedWeek = normalizeScheduleWeekPayload(res.week);
       setScheduleByZone((prev) => ({ ...prev, [zoneKey]: normalizedWeek }));
       setSavedScheduleByZone((prev) => ({ ...prev, [zoneKey]: normalizedWeek }));
+      setHomeScheduleByZone((prev) => ({ ...prev, [zoneKey]: normalizedWeek }));
       setScheduleIdByZone((prev) => ({ ...prev, [zoneKey]: Number(res.scheduleId) || prev[zoneKey] || null }));
       showScheduleNotice(zoneId, dayIndex, 'saved', 'Schedule saved.', 2200);
     } catch (err) {
@@ -962,11 +942,11 @@ export default function App() {
     setIsRefreshing(true);
     try {
       await loadDashboard();
-      loadHomeSchedules(true);
+      setScheduleRefresh((n) => n + 1);
     } finally {
       setIsRefreshing(false);
     }
-  }, [isRefreshing, loadDashboard, zones]);
+  }, [isRefreshing, loadDashboard]);
 
   const runStatsPullRefresh = useCallback(async () => {
     if (isStatsRefreshing) return;
@@ -1198,7 +1178,7 @@ export default function App() {
                   ) : null}
                   <p className="mt-1 break-all text-xs text-muted">Gateway {system.gatewayId}</p>
                 </div>
-                <Button onClick={() => onSelectSystem(system.gatewayId)}>Load this system</Button>
+                <Button disabled={systemsLoading} onClick={() => onSelectSystem(system.gatewayId)}>Load this system</Button>
               </Card>
             ))}
           </section>
@@ -1219,12 +1199,12 @@ export default function App() {
   const homeScheduleWeekByZone = Object.fromEntries(
     zones.map((zone) => {
       const key = String(zone.id);
-      return [key, savedScheduleByZone[key] || homeScheduleByZone[key] || null];
+      return [key, homeScheduleByZone[key] || savedScheduleByZone[key] || null];
     })
   );
   const connection = mapConnectionStatus(connectionState);
   const isErrorStatus = status.toLowerCase().includes('failed') || status.toLowerCase().includes('error');
-  const isDashboardLoading = connectionState === 'loading' && zones.length === 0;
+  const isDashboardLoading = connectionState === 'loading' && devices.length === 0;
   const pullProgress = Math.min(1, pullDistance / 56);
   const ringRadius = 10;
   const ringCircumference = 2 * Math.PI * ringRadius;
@@ -1332,7 +1312,9 @@ export default function App() {
         targetDraft={targetDraft}
         setTargetDraft={setTargetDraft}
         setSelectedZoneId={setSelectedZoneId}
-        status={status}
+        status={connectionState === 'error' ? notice : status}
+        notice={connectionState === 'error' ? '' : notice}
+        scheduleUnavailable={scheduleUnavailable}
         writeTarget={writeTarget}
         renderBottomNav={renderBottomNav}
         dialPointerIdRef={dialPointerIdRef}
@@ -1354,7 +1336,7 @@ export default function App() {
         ringRadius={ringRadius}
         ringCircumference={ringCircumference}
         ringDashOffset={ringDashOffset}
-        isErrorStatus={isErrorStatus}
+        isErrorStatus={isErrorStatus || connectionState === 'error'}
         isDashboardLoading={isDashboardLoading}
         onRetryLoad={() => void loadDashboard()}
         zones={zones}

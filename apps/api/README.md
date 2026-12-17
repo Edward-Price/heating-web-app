@@ -5,11 +5,30 @@ Node API (Node 20+) with provider integration:
 - `POST /auth/login` (Beanbag MD5 login)
 - `GET /systems` (list the gateways/systems available to the account)
 - `POST /systems/select` (select the gateway used by provider calls)
+- `POST /auth/refresh` (renew the current Beanbag session)
 - `POST /auth/logout`
 - `GET /devices` (SI=11 HI=49)
 - `GET /state` (SI=1 HI=3)
 - `POST /zones/:id/target-temp` (SI=15 HI=2)
 - `POST /hot-water/:id/boost` (SI=16 HI=2)
+
+## Session storage
+
+Compose stores encrypted sessions in `apps/data/sessions.sqlite` on the existing data mount.
+Keep this directory across deployments. Set `SESSION_DB_PATH` to change the database location.
+The browser token is required to decrypt a session. Passwords are never saved.
+Existing in-memory sessions require one new sign-in after upgrading.
+
+Sessions expire after 30 days of inactivity. The web app requests renewal at startup,
+when returning to the foreground, and every 10 minutes while visible. Beanbag can
+expire a session earlier. A confirmed 401 ends the session. Network interruptions
+and provider outages leave the local session intact.
+
+The browser keeps one dashboard snapshot for up to 24 hours, shown only after
+the API restores the selected gateway. Signing out clears the snapshot.
+
+Run the isolated restart and provider tests with `node --test apps/api/test/session.test.js`
+from the repository root.
 
 ## Node version
 

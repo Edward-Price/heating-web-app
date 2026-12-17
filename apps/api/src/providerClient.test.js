@@ -90,3 +90,11 @@ test('a rejected keepalive is returned and a later refresh can recover', async (
   await getState(s, seq);
   assert.deepEqual(packets.slice(-2).map(p => p.SI), [103, 1]);
 });
+
+test('separately restored objects for one stored session share the queue', async () => {
+  reset();
+  const restoredState = () => ({ sequence: 0, queueKey: 'same-session' });
+  await Promise.all([getDevices(session(), restoredState()), getState(session(), restoredState())]);
+  assert.equal(maxActive, 1);
+  assert.deepEqual(packets.map((p) => p.SI), [103, 11, 103, 1]);
+});

@@ -1,0 +1,100 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const { WebSocketServer } = require('ws');
+
+test('session survives restart, uses unique request IDs and handles provider expiry', async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'heating-session-'));
+  const db = path.join(dir, 'sessions.sqlite');
+  const routes = [];
+  const ids = [];
+  let refreshStatus = 200;
+  const provider = http.createServer((req, res) => {
+    routes.push(req.url);
+    if (req.url === '/SessionRefresh') {
+      assert.equal(req.method, 'POST');
+      assert.equal(req.headers.authorization, 'Bearer mock-provider-secret');
+      assert.equal(req.headers['session-id'], '42');
+      res.statusCode = refreshStatus;
+    }
+    res.end(JSON.stringify(req.url === '/LoginRequest'
+      ? { RI: '1', D: { JT: 'mock-provider-secret', SI: 42, GD: [{ GMI: 123 }] } }
+      : { D: true }));
+  });
+  const ws = new WebSocketServer({ server: provider });
+  ws.on('connection', (socket) => socket.on('message', (message) => {
+    const { I, P } = JSON.parse(message);
+    ids.push(I);
+    assert.equal(P[0].GMI, 123);
+    const R = P[0].HI === 49 ? [{ CN: 1, ZNM: 'Kitchen' }] : { V: [{ I: 1, V: [{ I: 2, V: 195 }] }] };
+    socket.send(JSON.stringify({ I, R }));
+  }));
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const host = '127.0.0.1:' + provider.address().port;
+  let child;
+  let base;
+  async function start() {
+    child = spawn(process.execPath, [require.resolve('../src/server')], {
+      env: {
+        ...process.env, API_PORT: '0', SESSION_DB_PATH: db, STATS_DB_PATH: path.join(dir, 'stats.sqlite'),
+        STATS_PROVIDER_EMAIL: '', STATS_PROVIDER_PASSWORD: '',
+        PROVIDER_REST_BASE: 'http://' + host, PROVIDER_WS_URL: 'ws://' + host,
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const [line] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+    base = 'http://127.0.0.1:' + line.toString().match(/localhost:(\d+)/)[1];
+  }
+  async function stop() {
+    if (child && child.exitCode === null && !child.killed) {
+      child.kill();
+      await once(child, 'exit');
+    }
+  }
+  t.after(async () => {
+    await stop();
+    ws.close();
+    provider.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  let token = '';
+  async function request(route, body) {
+    const res = await fetch(base + route, {
+      headers: { 'X-Session-Token': token, 'Content-Type': 'application/json' },
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+    });
+    return { status: res.status, ...await res.json() };
+  }
+  await start();
+  const credentials = { email: 'test@example.org', password: 'test-only' };
+  token = (await request('/auth/login', credentials)).appSessionToken;
+  assert.ok(token);
+  assert.equal((await request('/systems/select', { gatewayId: '123' })).ok, true);
+  assert.equal((await request('/devices')).devices[0].name, 'Kitchen');
+  await stop();
+  const bytes = readFileSync(db);
+  assert.equal(bytes.includes(token), false);
+  assert.equal(bytes.includes('mock-provider-secret'), false);
+  await start();
+  assert.equal((await request('/systems')).selectedGatewayId, '123');
+  const [, state] = await Promise.all([request('/devices'), request('/state')]);
+  assert.equal(state.stateByDeviceId[1].currentTemp, 19.5);
+  assert.deepEqual(ids.sort(), ['42-1', '42-2', '42-3', '42-4', '42-5', '42-6']);
+  assert.deepEqual(routes, ['/LoginRequest', '/GetInstallations', '/GetHome?GatewayMACID=123']);
+  assert.equal((await request('/auth/refresh', {})).status, 200);
+  refreshStatus = 503;
+  assert.equal((await request('/auth/refresh', {})).status, 502);
+  assert.equal((await request('/systems')).status, 200);
+  refreshStatus = 401;
+  assert.equal((await request('/auth/refresh', {})).status, 401);
+  assert.equal((await request('/systems')).status, 401);
+  token = (await request('/auth/login', credentials)).appSessionToken;
+  assert.equal((await request('/auth/logout', {})).status, 200);
+  assert.equal((await request('/systems')).status, 401);
+});

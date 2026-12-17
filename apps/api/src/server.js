@@ -25,6 +25,7 @@ loadEnvFile(path.resolve(process.cwd(), '.env'));
 
 const {
   login,
+  refreshSession,
   selectGateway,
   getDevices,
   getState,
@@ -43,6 +44,7 @@ const { connectionErrorMessage, providerReadErrorMessage } = require('./provider
 const { appendSnapshot, queryZoneSeries } = require('./statsStore');
 const {
   createSession,
+  saveSession,
   deleteSession,
   extractTokenFromRequest,
   sanitizeProviderLogin,
@@ -587,8 +589,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       const providerSession = await login(email, password);
-      const appSessionToken = createSession(providerSession);
       const systems = await listSystems(providerSession);
+      providerSession.systems = systems;
+      const appSessionToken = createSession(providerSession);
 
       sendJson(res, 200, {
         ok: true,
@@ -601,6 +604,20 @@ const server = http.createServer(async (req, res) => {
           loginResponse: sanitizeProviderLogin(providerSession.raw),
         },
       });
+      return;
+    }
+
+    if (req.method === 'POST' && pathOnly === '/auth/refresh') {
+      const auth = requireSession(req, res);
+      if (!auth) return;
+      const result = await refreshSession(auth.session.providerSession);
+      if (result.statusCode === 401) {
+        deleteSession(auth.token);
+        sendJson(res, 401, { ok: false, error: 'Session expired' });
+        return;
+      }
+      const ok = result.statusCode === 200 && result.body?.D !== false;
+      sendJson(res, ok ? 200 : 502, { ok });
       return;
     }
 
@@ -698,7 +715,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathOnly === '/systems') {
       const auth = requireSession(req, res);
       if (!auth) return;
-      const systems = await listSystems(auth.session.providerSession);
+      const systems = auth.session.providerSession.systems;
       sendJson(res, 200, {
         ok: true,
         systems,
@@ -721,7 +738,7 @@ const server = http.createServer(async (req, res) => {
 
       try {
         const system = selectGateway(auth.session.providerSession, gatewayId);
-        auth.session.seqState = { sequence: 0 };
+        saveSession(auth.token, auth.session.providerSession);
         sendJson(res, 200, {
           ok: true,
           system: { gatewayId: system.gatewayId, name: system.name },
@@ -807,6 +824,10 @@ const server = http.createServer(async (req, res) => {
       const zoneId = Number(zoneScheduleMatch[1]);
       const providerResponse = await getZoneSchedule(auth.session.providerSession, auth.session.seqState, zoneId);
       const parsed = parseSchedule(providerResponse);
+      if (extractProviderError(providerResponse) || parsed.week.length !== 7) {
+        sendJson(res, 502, { ok: false, error: 'Provider schedule unavailable' });
+        return;
+      }
       sendJson(res, 200, {
         ok: true,
         zoneId,
@@ -974,7 +995,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[api] listening on http://localhost:${PORT}`);
+  console.log(`[api] listening on http://localhost:${server.address().port}`);
   if (!STATS_PROVIDER_EMAIL || !STATS_PROVIDER_PASSWORD) {
     console.log('[api][stats] collector disabled (set STATS_PROVIDER_EMAIL and STATS_PROVIDER_PASSWORD)');
     return;

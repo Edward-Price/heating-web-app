@@ -13,6 +13,7 @@ services:
       STATS_PROVIDER_PASSWORD: ${STATS_PROVIDER_PASSWORD}
       STATS_PROVIDER_GATEWAY_ID: ${STATS_PROVIDER_GATEWAY_ID:-}
       STATS_POLL_MINUTES: ${STATS_POLL_MINUTES:-15}
+      SESSION_DB_PATH: /app/apps/data/sessions.sqlite
       STATS_DB_PATH: /app/apps/data/stats.sqlite
     volumes:
       - ./apps/data:/app/apps/data
