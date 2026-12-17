@@ -10,7 +10,10 @@ const idleLimit = 30 * 86400000;
 db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, data BLOB NOT NULL, sequence INTEGER DEFAULT 0, updated INTEGER NOT NULL
-  )
+  );
+  CREATE TABLE IF NOT EXISTS system_names (
+    account_gateway TEXT PRIMARY KEY, name TEXT NOT NULL
+  );
 `);
 const purge = db.prepare('DELETE FROM sessions WHERE updated < ?');
 purge.run(Date.now() - idleLimit);
@@ -64,6 +67,21 @@ function getSession(token) {
   };
 }
 
+function systemNameKey(userId, gatewayId) {
+  return sessionId(JSON.stringify([String(userId), String(gatewayId)]));
+}
+
+function getSystemName(userId, gatewayId) {
+  if (!userId) return null;
+  return db.prepare('SELECT name FROM system_names WHERE account_gateway = ?')
+    .get(systemNameKey(userId, gatewayId))?.name;
+}
+
+function setSystemName(userId, gatewayId, name) {
+  db.prepare('INSERT OR REPLACE INTO system_names (account_gateway, name) VALUES (?, ?)')
+    .run(systemNameKey(userId, gatewayId), name);
+}
+
 function deleteSession(token) {
   if (token) db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId(token));
 }
@@ -105,6 +123,8 @@ function stats() {
 }
 
 module.exports = {
+  getSystemName,
+  setSystemName,
   createSession,
   saveSession,
   getSession,

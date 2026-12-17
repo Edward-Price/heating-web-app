@@ -31,6 +31,56 @@ const THEME_STORAGE_KEY = 'heating-web-theme';
 const DEBUG_LAYOUT_STORAGE_KEY = 'heating-web-debug-layout';
 const EMPTY_SCHEDULE_NOTICE = { kind: 'neutral', text: '', dismissAt: null, zoneId: null, dayIndex: null };
 
+function SystemCard({ system, disabled, onSelect, onRename }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  async function save(event) {
+    event.preventDefault();
+    setSaving(true);
+    try {
+      await onRename(draft.trim());
+      setEditing(false);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card className="grid content-between gap-3">
+      <div>
+        {editing ? (
+          <form onSubmit={save} className="grid gap-2">
+            <Input autoFocus required maxLength={60} aria-label="System name" value={draft}
+              onChange={(event) => setDraft(event.target.value)} />
+            <div className="flex gap-2">
+              <Button size="sm" disabled={saving || !draft.trim()}>{saving ? 'Saving…' : 'Save name'}</Button>
+              <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setEditing(false)}>Cancel</Button>
+            </div>
+            {error && <p role="alert" className="text-sm text-rose-600">{error}</p>}
+          </form>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="break-words text-lg font-semibold text-foreground">{system.name}</h2>
+            {system.canRename && (
+              <Button variant="outline" size="sm" disabled={disabled}
+                onClick={() => { setDraft(system.name); setError(''); setEditing(true); }}>Rename</Button>
+            )}
+          </div>
+        )}
+        {system.recordsStats && <p className="mt-1 text-sm font-medium text-accent">Temperature history recorded here</p>}
+        {system.serialNumber && <p className="mt-1 text-sm text-muted">Serial {system.serialNumber}</p>}
+        <p className="mt-1 break-all text-xs text-muted">Gateway {system.gatewayId}</p>
+      </div>
+      <Button disabled={disabled || editing} onClick={onSelect}>Load this system</Button>
+    </Card>
+  );
+}
+
 export default function App() {
   const [debugLayoutEnabled, setDebugLayoutEnabled] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -1170,16 +1220,13 @@ export default function App() {
 
           <section className="grid gap-3 md:grid-cols-2">
             {systems.map((system) => (
-              <Card key={system.gatewayId} className="grid gap-3">
-                <div>
-                  <h2 className="text-lg font-semibold text-foreground">{system.name || 'Heating system'}</h2>
-                  {system.serialNumber ? (
-                    <p className="mt-1 text-sm text-muted">Serial {system.serialNumber}</p>
-                  ) : null}
-                  <p className="mt-1 break-all text-xs text-muted">Gateway {system.gatewayId}</p>
-                </div>
-                <Button disabled={systemsLoading} onClick={() => onSelectSystem(system.gatewayId)}>Load this system</Button>
-              </Card>
+              <SystemCard key={system.gatewayId} system={system} disabled={systemsLoading}
+                onSelect={() => onSelectSystem(system.gatewayId)}
+                onRename={async (name) => {
+                  const result = await apiPut('/systems/name', { gatewayId: system.gatewayId, name });
+                  setSystems(result.systems);
+                }}
+              />
             ))}
           </section>
 

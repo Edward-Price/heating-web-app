@@ -43,6 +43,8 @@ const { sendJson, readJson } = require('./http');
 const { connectionErrorMessage, providerReadErrorMessage } = require('./providerErrors');
 const { appendSnapshot, queryZoneSeries } = require('./statsStore');
 const {
+  getSystemName,
+  setSystemName,
   createSession,
   saveSession,
   deleteSession,
@@ -175,6 +177,21 @@ async function resolveHomeNames(providerSession, systems) {
       system.homeNameResolved = true;
     }
   }));
+}
+
+function displaySystems(provider) {
+  const collectorId = collectorState.providerSession?.gatewayId || STATS_PROVIDER_GATEWAY_ID;
+  const ordered = provider.systems.map((system) => system.gatewayId).sort();
+  return provider.systems.map(({ gatewayId, name, serialNumber }) => {
+    const alias = getSystemName(provider.userId, gatewayId);
+    const label = name && name !== serialNumber && name !== gatewayId
+      ? name : `Heating system ${ordered.indexOf(gatewayId) + 1}`;
+    return {
+      gatewayId, serialNumber, name: alias || label,
+      canRename: Boolean(provider.userId),
+      recordsStats: gatewayId === collectorId,
+    };
+  });
 }
 
 function parseDevices(providerResponse) {
@@ -598,7 +615,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, {
         ok: true,
         appSessionToken,
-        systems,
+        systems: displaySystems(providerSession),
         provider: {
           userId: providerSession.userId,
           sessionId: providerSession.sessionId,
@@ -735,9 +752,25 @@ const server = http.createServer(async (req, res) => {
       }
       sendJson(res, 200, {
         ok: true,
-        systems: provider.systems,
+        systems: displaySystems(provider),
         selectedGatewayId: provider.gatewayId,
       });
+      return;
+    }
+
+    if (req.method === 'PUT' && pathOnly === '/systems/name') {
+      const body = await readJson(req);
+      const auth = requireSession(req, res);
+      if (!auth) return;
+      const provider = auth.session.providerSession;
+      const system = provider.systems.find((s) => s.gatewayId === String(body.gatewayId));
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!system || !provider.userId || !name || name.length > 60) {
+        sendJson(res, 400, { ok: false, error: 'Choose an available system and enter a name of up to 60 characters.' });
+        return;
+      }
+      setSystemName(provider.userId, system.gatewayId, name);
+      sendJson(res, 200, { ok: true, systems: displaySystems(provider) });
       return;
     }
 
@@ -758,7 +791,7 @@ const server = http.createServer(async (req, res) => {
         saveSession(auth.token, auth.session.providerSession);
         sendJson(res, 200, {
           ok: true,
-          system: { gatewayId: system.gatewayId, name: system.name },
+          system: displaySystems(auth.session.providerSession).find((s) => s.gatewayId === system.gatewayId),
         });
       } catch (err) {
         sendJson(res, 404, { ok: false, error: err.message });

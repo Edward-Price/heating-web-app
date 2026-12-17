@@ -33,7 +33,7 @@ test('session survives restart, uses unique request IDs and handles provider exp
       return;
     }
     res.end(JSON.stringify(req.url === '/LoginRequest'
-      ? { RI: '1', D: { JT: 'mock-provider-secret', SI: 42, GD: [{ GMI: 123, LI: 'Original label' }, { GMI: 456 }] } }
+      ? { RI: '1', D: { JT: 'mock-provider-secret', SI: 42, UI: 100, GD: [{ GMI: 123, LI: 'Original label' }, { GMI: 456 }] } }
       : { D: true }));
   });
   const ws = new WebSocketServer({ server: provider });
@@ -74,10 +74,10 @@ test('session survives restart, uses unique request IDs and handles provider exp
     rmSync(dir, { recursive: true, force: true });
   });
   let token = '';
-  async function request(route, body) {
+  async function request(route, body, method = body ? 'POST' : 'GET') {
     const res = await fetch(base + route, {
       headers: { 'X-Session-Token': token, 'Content-Type': 'application/json' },
-      method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+      method, body: JSON.stringify(body),
     });
     return { status: res.status, ...await res.json() };
   }
@@ -105,6 +105,10 @@ test('session survives restart, uses unique request IDs and handles provider exp
   assert.deepEqual(ids.sort(), ['42-1', '42-2', '42-3', '42-4', '42-5', '42-6']);
   assert.deepEqual(routes, ['/LoginRequest', '/GetInstallations', '/GetHome?GatewayMACID=123', '/GetHome?GatewayMACID=456', '/GetHome?GatewayMACID=123']);
   assert.equal((await request('/auth/refresh', {})).status, 200);
+  assert.equal((await request('/systems/name', { gatewayId: '999', name: 'Invalid' }, 'PUT')).status, 400);
+  const renamed = await request('/systems/name', { gatewayId: '123', name: '  My home  ' }, 'PUT');
+  assert.deepEqual(renamed.systems.map((s) => s.name), ['My home', 'Town house']);
+  assert.equal((await request('/systems')).selectedGatewayId, '123');
   refreshStatus = 503;
   assert.equal((await request('/auth/refresh', {})).status, 502);
   assert.equal((await request('/systems')).status, 200);
@@ -112,6 +116,7 @@ test('session survives restart, uses unique request IDs and handles provider exp
   assert.equal((await request('/auth/refresh', {})).status, 401);
   assert.equal((await request('/systems')).status, 401);
   token = (await request('/auth/login', credentials)).appSessionToken;
+  assert.equal((await request('/systems')).systems[0].name, 'My home');
   assert.equal((await request('/auth/logout', {})).status, 200);
   assert.equal((await request('/systems')).status, 401);
 });
