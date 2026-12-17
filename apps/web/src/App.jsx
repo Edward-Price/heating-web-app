@@ -229,20 +229,26 @@ export default function App() {
   useEffect(() => {
     if (!sessionToken) return;
     let stopped = false;
-    async function refreshNames() {
-      for (const id of JSON.parse(visibleGateways)) {
+    let retry;
+    async function refreshNames(ids, attempt = 0) {
+      const failed = [];
+      for (const id of ids) {
         if (stopped) return;
         try {
           const { name } = await apiGet(`/systems/name?gatewayId=${encodeURIComponent(id)}`);
           if (stopped) return;
           setSystems((prev) => prev.map((s) => s.gatewayId === id ? { ...s, name } : s));
-        } catch {
-          // Keep any saved name if the gateway is offline.
+        } catch (err) {
+          if (stopped || err.message === 'Unauthorized') return;
+          failed.push(id);
         }
       }
+      if (!stopped && failed.length && attempt < 3) {
+        retry = setTimeout(() => refreshNames(failed, attempt + 1), 3000 * 2 ** attempt);
+      }
     }
-    void refreshNames();
-    return () => { stopped = true; };
+    void refreshNames(JSON.parse(visibleGateways));
+    return () => { stopped = true; clearTimeout(retry); };
   }, [apiGet, sessionToken, visibleGateways]);
 
   const zones = useMemo(() => devices.filter((d) => d.type === 'zone'), [devices]);
@@ -353,19 +359,19 @@ export default function App() {
 
   useEffect(() => {
     if (!sessionToken) return;
-    let lastRefresh = 0;
+    let lastRefresh = Date.now();
     function renew() {
       if (document.hidden || Date.now() - lastRefresh < 30000) return;
       lastRefresh = Date.now();
       // Only a confirmed 401 should end the session on a flaky connection.
       apiPost('/auth/refresh').catch(() => {});
     }
-    const start = setTimeout(renew, 0);
+    // Do not invalidate a working token on every page load. A rejected
+    // read can renew immediately on the server, even after a long absence.
     const interval = setInterval(renew, 10 * 60000);
     document.addEventListener('visibilitychange', renew);
     window.addEventListener('online', renew);
     return () => {
-      clearTimeout(start);
       clearInterval(interval);
       document.removeEventListener('visibilitychange', renew);
       window.removeEventListener('online', renew);
@@ -482,7 +488,6 @@ export default function App() {
 
   function onChangeSystem() {
     setMenuOpen(false);
-    clearDashboardCache();
     setStatsSeriesByZone({});
     setSelectedSystemId(null);
     setSelectedZoneId(null);

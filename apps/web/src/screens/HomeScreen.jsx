@@ -258,7 +258,7 @@ export default function HomeScreen({
         >
           <ScreenHeader
             title={systemName}
-            subtitle={isDashboardLoading ? 'Loading…' : `${zoneCountLabel} · ${anyHeating ? 'Heating active' : missingState ? 'Awaiting readings' : 'Idle'}`}
+            subtitle={isDashboardLoading ? 'Loading…' : !zones.length && !hotWater ? 'Waiting for readings' : `${zoneCountLabel} · ${anyHeating ? 'Heating active' : missingState ? 'Awaiting readings' : 'Idle'}`}
             onOpenMenu={() => setMenuOpen(true)}
             right={
               <div className="flex shrink-0 items-center gap-1.5 rounded-full bg-white/80 px-3 py-1.5 text-xs font-medium text-muted shadow-sm dark:bg-slate-800">

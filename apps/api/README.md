@@ -19,8 +19,11 @@ Keep this directory across deployments. Set `SESSION_DB_PATH` to change the data
 The browser token is required to decrypt a session. Passwords are never saved.
 Existing in-memory sessions require one new sign-in after upgrading.
 
-Sessions expire after 30 days of inactivity. The web app requests renewal at startup,
-when returning to the foreground, and every 10 minutes while visible. Beanbag can
+Sessions expire after 30 days of inactivity. The web app requests renewal on return
+to the foreground and every 10 minutes while visible. The API stores the replacement
+token before allowing queued gateway traffic to continue. A WebSocket read rejected
+with code 4001 and reason 856 triggers one renewal and one retry. This recovery
+never replays a heating command. Beanbag can
 expire a session earlier. A confirmed 401 ends the session. Network interruptions
 and provider outages leave the local session intact.
 

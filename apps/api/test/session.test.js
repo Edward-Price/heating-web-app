@@ -14,13 +14,22 @@ test('session survives restart, uses unique request IDs and handles provider exp
   const routes = [];
   const ids = [];
   let refreshStatus = 200;
+  let bearer = 'mock-provider-secret';
+  let rotations = 0;
+  let rejectSocket = false;
+  let invalidSockets = 0;
   const provider = http.createServer((req, res) => {
     routes.push(req.url);
     if (req.url === '/SessionRefresh') {
       assert.equal(req.method, 'POST');
-      assert.equal(req.headers.authorization, 'Bearer mock-provider-secret');
+      assert.equal(req.headers.authorization, 'Bearer ' + bearer);
       assert.equal(req.headers['session-id'], '42');
       res.statusCode = refreshStatus;
+      if (refreshStatus === 200) {
+        bearer = 'rotated-' + ++rotations;
+        setTimeout(() => res.end(JSON.stringify({ RI: '1', D: { UI: 100, SI: 42, JT: bearer } })), 40);
+        return;
+      }
     }
     if (req.url === '/GetInstallations') {
       res.end(JSON.stringify({ D: [{ GI: { GMI: 123, GSN: 'serial' }, HD: {} }] }));
@@ -37,7 +46,13 @@ test('session survives restart, uses unique request IDs and handles provider exp
       : { D: true }));
   });
   const ws = new WebSocketServer({ server: provider });
-  ws.on('connection', (socket) => socket.on('message', (message) => {
+  ws.on('connection', (socket, req) => socket.on('message', (message) => {
+    if (rejectSocket || req.headers.authorization !== 'Bearer ' + bearer) {
+      rejectSocket = false;
+      invalidSockets++;
+      socket.close(4001, '856');
+      return;
+    }
     const { I, P } = JSON.parse(message);
     if (P[0].HI === 17) {
       assert.equal(P.length, 1);
@@ -122,7 +137,22 @@ test('session survives restart, uses unique request IDs and handles provider exp
   const cached = await request('/systems');
   assert.equal(cached.selectedGatewayId, '123');
   assert.deepEqual(cached.systems.map((s) => s.name), ['New home', null]);
-  assert.equal((await request('/auth/refresh', {})).status, 200);
+  const refresh = request('/auth/refresh', {});
+  await once(provider, 'request');
+  const [renewed, devices, readings] = await Promise.all([refresh, request('/devices'), request('/state')]);
+  assert.equal(renewed.status, 200);
+  assert.equal(devices.devices[0].name, 'Kitchen');
+  assert.equal(readings.stateByDeviceId[1].currentTemp, 19.5);
+  assert.equal(invalidSockets, 0);
+  await stop();
+  await start();
+  assert.equal((await request('/devices')).status, 200);
+  assert.equal(rotations, 1);
+  rejectSocket = true;
+  assert.equal((await nameFor(456)).status, 200);
+  assert.equal(invalidSockets, 1);
+  assert.equal(rotations, 2);
+  assert.equal((await request('/state')).status, 200);
   assert.equal((await request('/systems/name', { gatewayId: '999', name: 'Invalid' }, 'PUT')).status, 400);
   const renamed = await request('/systems/name', { gatewayId: '123', name: '  My home  ' }, 'PUT');
   assert.deepEqual(renamed.systems.map((s) => s.name), ['My home', null]);

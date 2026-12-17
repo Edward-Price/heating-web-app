@@ -26,6 +26,7 @@ loadEnvFile(path.resolve(process.cwd(), '.env'));
 const {
   login,
   refreshSession,
+  queueProviderOperation,
   selectGateway,
   getDevices,
   getDeviceMetadata,
@@ -51,6 +52,7 @@ const {
   deleteSession,
   extractTokenFromRequest,
   sanitizeProviderLogin,
+  getSession,
   touchSession,
   stats,
 } = require('./sessionStore');
@@ -77,6 +79,37 @@ function getStatsCollectionStatus(selectedGatewayId) {
   return collectorState.lastCollectedAt ? 'collecting' : 'waiting';
 }
 
+class SessionExpired extends Error {}
+class RefreshFailed extends Error {}
+
+function currentProvider(token) {
+  const session = getSession(token);
+  if (!session) throw new SessionExpired();
+  return session.providerSession;
+}
+
+async function renewProvider(token, expectedToken) {
+  const before = currentProvider(token);
+  if (expectedToken && before.token !== expectedToken) return; // A queued renewal already succeeded.
+  const result = await refreshSession(before);
+  if (result.statusCode === 401) {
+    deleteSession(token);
+    throw new SessionExpired();
+  }
+  const data = result.body?.D;
+  if (result.statusCode !== 200 || ![1, '1'].includes(result.body?.RI) ||
+      typeof data?.JT !== 'string' || !data.JT || !data.SI ||
+      (before.userId && String(data.UI) !== String(before.userId))) {
+    throw new RefreshFailed('Unable to refresh the heating connection.');
+  }
+  // Preserve gateway/name updates made while Beanbag was responding. Never
+  // recreate a session that was signed out while the refresh was in flight.
+  const latest = currentProvider(token);
+  latest.token = data.JT;
+  latest.sessionId = String(data.SI);
+  saveSession(token, latest);
+}
+
 function requireSession(req, res) {
   const token = extractTokenFromRequest(req);
   if (!token) {
@@ -90,6 +123,8 @@ function requireSession(req, res) {
     return null;
   }
 
+  session.seqState.current = () => currentProvider(token);
+  session.seqState.renew = () => renewProvider(token);
   return { token, session };
 }
 
@@ -630,14 +665,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathOnly === '/auth/refresh') {
       const auth = requireSession(req, res);
       if (!auth) return;
-      const result = await refreshSession(auth.session.providerSession);
-      if (result.statusCode === 401) {
-        deleteSession(auth.token);
-        sendJson(res, 401, { ok: false, error: 'Session expired' });
-        return;
-      }
-      const ok = result.statusCode === 200 && result.body?.D !== false;
-      sendJson(res, ok ? 200 : 502, { ok });
+      const { providerSession, seqState } = auth.session;
+      await queueProviderOperation(providerSession, seqState, () => renewProvider(auth.token, providerSession.token));
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -807,9 +837,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && pathOnly === '/systems/select') {
+      const body = await readJson(req);
       const auth = requireSession(req, res);
       if (!auth) return;
-      const body = await readJson(req);
       const gatewayId = typeof body.gatewayId === 'string' || typeof body.gatewayId === 'number'
         ? String(body.gatewayId)
         : '';
@@ -1068,6 +1098,14 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { ok: false, error: 'Not found' });
   } catch (err) {
+    if (err instanceof SessionExpired) {
+      sendJson(res, 401, { ok: false, error: 'Session expired' });
+      return;
+    }
+    if (err instanceof RefreshFailed) {
+      sendJson(res, 502, { ok: false, error: err.message });
+      return;
+    }
     console.warn('[api] request failed', req.method, (req.url || '/').split('?')[0], err?.message || String(err));
     sendJson(res, 500, {
       ok: false,

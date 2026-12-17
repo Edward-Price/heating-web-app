@@ -158,28 +158,42 @@ function buildPacket({ providerSession, SI, HI, payload, useStringGmi, omitPaylo
 
 const requestQueues = new Map();
 
-function sendProviderRequest(providerSession, state, options) {
-  // Each operation opens its own socket. Keep requests on a provider session from
-  // overlapping, including dashboard, schedule and user-triggered requests.
-  // SQLite restores a separate object per HTTP request. Use the stable session hash.
-  const queueKey = state.queueKey || providerSession;
-  const previous = requestQueues.get(queueKey) || Promise.resolve();
-  // Capture the selected system now so queued work cannot switch to another gateway.
-  const requestSession = { ...providerSession };
-  const pending = previous.catch(() => {}).then(async () => {
-    if (options.keepaliveBeforeRead) {
-      // The official app sends a clock/keepalive tick during its refresh burst.
-      // Prepare the gateway before reads, including after a period of inactivity.
-      const ready = await sendProviderRequestNow(requestSession, state, {
-        SI: 103, HI: 2, payload: [Math.floor(Date.now() / 1000)], timeoutMs: 5000,
-      });
-      if (ready && ready.E) return ready;
-    }
-    return sendProviderRequestNow(requestSession, state, options);
-  });
-  requestQueues.set(queueKey, pending);
+// Renewal rotates the bearer token. Queue it with socket operations, including
+// operations from other HTTP requests that restored the same SQLite session.
+function queueProviderOperation(providerSession, state, operation) {
+  const key = state.queueKey || providerSession;
+  const previous = requestQueues.get(key) || Promise.resolve();
+  const pending = previous.catch(() => {}).then(operation);
+  requestQueues.set(key, pending);
   return pending.finally(() => {
-    if (requestQueues.get(queueKey) === pending) requestQueues.delete(queueKey);
+    if (requestQueues.get(key) === pending) requestQueues.delete(key);
+  });
+}
+
+function sendProviderRequest(providerSession, state, options) {
+  // Keep the requested gateway, but obtain credentials only when our turn starts.
+  const gatewayId = providerSession.gatewayId;
+  return queueProviderOperation(providerSession, state, async () => {
+    async function send() {
+      const current = state.current ? state.current() : providerSession;
+      const requestSession = { ...current, gatewayId };
+      if (options.keepaliveBeforeRead) {
+        const ready = await sendProviderRequestNow(requestSession, state, {
+          SI: 103, HI: 2, payload: [Math.floor(Date.now() / 1000)], timeoutMs: 5000,
+        });
+        if (ready && ready.E) return ready;
+      }
+      return sendProviderRequestNow(requestSession, state, options);
+    }
+    try {
+      return await send();
+    } catch (error) {
+      // Beanbag closes sockets using an old token with 4001/856. Recover
+      // inside the queue and replay only a read, never a heating command.
+      if (!options.readOnly || !state.renew || error.closeCode !== 4001 || error.closeReason !== '856') throw error;
+      await state.renew();
+      return send();
+    }
   });
 }
 
@@ -238,6 +252,7 @@ async function sendProviderRequestNow(providerSession, state, { SI, HI, payload,
       }
       return response;
     } catch (err) {
+      if (err.closeCode === 4001 && err.closeReason === '856') throw err;
       lastErr = err;
       const msg = err && err.message ? err.message : String(err);
       const is708 = msg.includes('reason=708');
@@ -255,12 +270,13 @@ async function sendProviderRequestNow(providerSession, state, { SI, HI, payload,
 function getDeviceMetadata(providerSession, state, gatewayId) {
   // Metadata is a header-only read. Never change the session's selected gateway.
   return sendProviderRequest({ ...providerSession, gatewayId }, state, {
-    SI: 11, HI: 17, timeoutMs: 3000,
+    readOnly: true, SI: 11, HI: 17, timeoutMs: 3000,
   });
 }
 
 async function getDevices(providerSession, state) {
   return sendProviderRequest(providerSession, state, {
+    readOnly: true,
     keepaliveBeforeRead: true,
     SI: 11,
     HI: 49,
@@ -270,6 +286,7 @@ async function getDevices(providerSession, state) {
 
 async function getState(providerSession, state) {
   return sendProviderRequest(providerSession, state, {
+    readOnly: true,
     keepaliveBeforeRead: true,
     SI: 1,
     HI: 3,
@@ -309,6 +326,7 @@ async function setHotWaterBoost(providerSession, state, deviceId, minutes) {
 async function getZoneSchedule(providerSession, state, zoneIdOrIndex) {
   // A timeout must never substitute a different zone's schedule.
   return sendProviderRequest(providerSession, state, {
+    readOnly: true,
     SI: 17,
     HI: 22,
     payload: [Number(zoneIdOrIndex)],
@@ -393,6 +411,7 @@ async function getUserList(providerSession) {
 module.exports = {
   login,
   refreshSession,
+  queueProviderOperation,
   selectGateway,
   getDevices,
   getDeviceMetadata,

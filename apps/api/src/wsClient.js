@@ -89,7 +89,10 @@ function wsRequest({ wsUrl, subprotocol, headers, request, timeoutMs = 12000 }) 
       clearTimeout(timer);
       const reason = Buffer.isBuffer(reasonBuffer) ? reasonBuffer.toString('utf8') : String(reasonBuffer || '');
       const preview = lastFrame ? String(lastFrame).slice(0, 240) : 'none';
-      reject(new Error(`WS closed before response (code=${code}, reason=${reason || 'n/a'}, requestId=${requestId}, req=${JSON.stringify(requestSummary)}, lastFrame=${preview})`));
+      const error = new Error(`WS closed before response (code=${code}, reason=${reason || 'n/a'}, requestId=${requestId}, req=${JSON.stringify(requestSummary)}, lastFrame=${preview})`);
+      error.closeCode = code;
+      error.closeReason = reason;
+      reject(error);
     });
   });
 }
