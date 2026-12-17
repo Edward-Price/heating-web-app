@@ -4,7 +4,7 @@ export default function ScreenHeader({ title, subtitle, onOpenMenu, right }) {
   return (
     <header className="flex items-start justify-between gap-3">
       <div className="min-w-0">
-        <h1 className="truncate text-3xl font-bold tracking-tight text-foreground">{title}</h1>
+        {title && <h1 className="truncate text-3xl font-bold tracking-tight text-foreground">{title}</h1>}
         {subtitle ? <p className="mt-0.5 text-sm text-muted">{subtitle}</p> : null}
       </div>
       <div className="mt-1 flex shrink-0 items-center gap-2">

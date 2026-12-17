@@ -68,15 +68,12 @@ async function login(email, password, oi = 1550005) {
   const token = body.D.JT;
   const sessionId = String(body.D.SI || '');
   const systems = (Array.isArray(body.D.GD) ? body.D.GD : [])
-    .map((gateway, index) => {
+    .map((gateway) => {
       const gatewayId = String((gateway && gateway.GMI) || '');
       if (!gatewayId) return null;
       return {
         gatewayId,
-        name: String(
-          (gateway && (gateway.HN || gateway.LI || gateway.DN))
-          || `Heating system ${index + 1}`
-        ),
+        name: gateway.HN || gateway.LI || gateway.DN || null,
         serialNumber: gateway && (gateway.GSN || gateway.SN)
           ? String(gateway.GSN || gateway.SN)
           : null,
@@ -192,7 +189,7 @@ async function sendProviderRequestNow(providerSession, state, { SI, HI, payload,
   }
   const canOmitPayload = Array.isArray(payload) && payload.length === 0;
 
-  const variants = [
+  const variants = payload === undefined ? [{ useStringGmi: false, omitPayload: true }] : [
     { useStringGmi: false, omitPayload: false },
     { useStringGmi: true, omitPayload: false },
   ];
@@ -253,6 +250,13 @@ async function sendProviderRequestNow(providerSession, state, { SI, HI, payload,
 
   if (lastErrorResponse) return lastErrorResponse;
   throw lastErr || new Error('Provider request failed');
+}
+
+function getDeviceMetadata(providerSession, state, gatewayId) {
+  // Metadata is a header-only read. Never change the session's selected gateway.
+  return sendProviderRequest({ ...providerSession, gatewayId }, state, {
+    SI: 11, HI: 17, timeoutMs: 3000,
+  });
 }
 
 async function getDevices(providerSession, state) {
@@ -391,6 +395,7 @@ module.exports = {
   refreshSession,
   selectGateway,
   getDevices,
+  getDeviceMetadata,
   getState,
   writeZoneTargetTemp,
   setHotWaterBoost,

@@ -28,6 +28,7 @@ const {
   refreshSession,
   selectGateway,
   getDevices,
+  getDeviceMetadata,
   getState,
   writeZoneTargetTemp,
   setHotWaterBoost,
@@ -181,13 +182,13 @@ async function resolveHomeNames(providerSession, systems) {
 
 function displaySystems(provider) {
   const collectorId = collectorState.providerSession?.gatewayId || STATS_PROVIDER_GATEWAY_ID;
-  const ordered = provider.systems.map((system) => system.gatewayId).sort();
-  return provider.systems.map(({ gatewayId, name, serialNumber }) => {
+  return provider.systems.map(({ gatewayId, name, serialNumber, deviceName }) => {
     const alias = getSystemName(provider.userId, gatewayId);
-    const label = name && name !== serialNumber && name !== gatewayId
-      ? name : `Heating system ${ordered.indexOf(gatewayId) + 1}`;
+    // Older saved sessions may contain a generated "Heating system 1" label.
+    const label = [deviceName, name].map((value) => typeof value === 'string' ? value.trim() : '')
+      .find((value) => value && value !== serialNumber && value !== gatewayId && !/^Heating system \d+$/i.test(value));
     return {
-      gatewayId, serialNumber, name: alias || label,
+      gatewayId, serialNumber, name: alias || label || null,
       canRename: Boolean(provider.userId),
       recordsStats: gatewayId === collectorId,
     };
@@ -755,6 +756,37 @@ const server = http.createServer(async (req, res) => {
         systems: displaySystems(provider),
         selectedGatewayId: provider.gatewayId,
       });
+      return;
+    }
+
+    if (req.method === 'GET' && pathOnly === '/systems/name') {
+      const auth = requireSession(req, res);
+      if (!auth) return;
+      const provider = auth.session.providerSession;
+      const gatewayId = searchParams.get('gatewayId');
+      const system = provider.systems.find((s) => s.gatewayId === gatewayId);
+      if (!system) {
+        sendJson(res, 404, { ok: false, error: 'Unknown system' });
+        return;
+      }
+      if (!getSystemName(provider.userId, gatewayId) &&
+          (!system.metadataAt || Date.now() - system.metadataAt > 15 * 60000)) {
+        const reply = await getDeviceMetadata(provider, auth.session.seqState, gatewayId);
+        const metadata = extractResponsePayload(reply);
+        // A failed read says nothing about the name. An explicit blank clears it.
+        if (!reply.E && metadata && Object.hasOwn(metadata, 'N')) {
+          const current = requireSession(req, res);
+          if (!current) return;
+          const latest = current.session.providerSession;
+          const target = latest.systems.find((s) => s.gatewayId === gatewayId);
+          target.deviceName = typeof metadata.N === 'string' ? metadata.N.trim() : null;
+          target.metadataAt = Date.now();
+          saveSession(auth.token, latest);
+          system.deviceName = target.deviceName;
+        }
+      }
+      const result = displaySystems(provider).find((s) => s.gatewayId === gatewayId);
+      sendJson(res, 200, { ok: true, name: result.name });
       return;
     }
 

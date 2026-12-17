@@ -65,16 +65,18 @@ function SystemCard({ system, disabled, onSelect, onRename }) {
           </form>
         ) : (
           <div className="flex items-center justify-between gap-2">
-            <h2 className="break-words text-lg font-semibold text-foreground">{system.name}</h2>
+            {system.name ? <h2 className="break-words text-lg font-semibold text-foreground">{system.name}</h2> : (
+              <p className="break-all font-medium">{system.serialNumber ? `Serial ${system.serialNumber}` : `Gateway ${system.gatewayId}`}</p>
+            )}
             {system.canRename && (
               <Button variant="outline" size="sm" disabled={disabled}
-                onClick={() => { setDraft(system.name); setError(''); setEditing(true); }}>Rename</Button>
+                onClick={() => { setDraft(system.name || ''); setError(''); setEditing(true); }}>Rename</Button>
             )}
           </div>
         )}
         {system.recordsStats && <p className="mt-1 text-sm font-medium text-accent">Temperature history recorded here</p>}
-        {system.serialNumber && <p className="mt-1 text-sm text-muted">Serial {system.serialNumber}</p>}
-        <p className="mt-1 break-all text-xs text-muted">Gateway {system.gatewayId}</p>
+        {(system.name || editing) && system.serialNumber && <p className="mt-1 text-sm text-muted">Serial {system.serialNumber}</p>}
+        {(system.name || system.serialNumber || editing) && <p className="mt-1 break-all text-xs text-muted">Gateway {system.gatewayId}</p>}
       </div>
       <Button disabled={disabled || editing} onClick={onSelect}>Load this system</Button>
     </Card>
@@ -221,6 +223,27 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [sessionToken, systems.length, systemsAttempt, apiGet, loadSystems]);
+
+  // Resolve labels separately so an offline gateway cannot block the picker.
+  const visibleGateways = JSON.stringify(selectedSystemId ? [selectedSystemId] : systems.map((s) => s.gatewayId));
+  useEffect(() => {
+    if (!sessionToken) return;
+    let stopped = false;
+    async function refreshNames() {
+      for (const id of JSON.parse(visibleGateways)) {
+        if (stopped) return;
+        try {
+          const { name } = await apiGet(`/systems/name?gatewayId=${encodeURIComponent(id)}`);
+          if (stopped) return;
+          setSystems((prev) => prev.map((s) => s.gatewayId === id ? { ...s, name } : s));
+        } catch {
+          // Keep any saved name if the gateway is offline.
+        }
+      }
+    }
+    void refreshNames();
+    return () => { stopped = true; };
+  }, [apiGet, sessionToken, visibleGateways]);
 
   const zones = useMemo(() => devices.filter((d) => d.type === 'zone'), [devices]);
   const scheduleDevices = useMemo(() => devices, [devices]);
@@ -1352,7 +1375,7 @@ export default function App() {
     <>
       <HomeScreen
         selectedZone={selectedZone}
-        systemName={selectedSystem?.name || 'Home'}
+        systemName={selectedSystem?.name}
         scheduleWeekByZone={homeScheduleWeekByZone}
         zoneState={zoneState}
         stateByDeviceId={stateByDeviceId}

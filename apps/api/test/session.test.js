@@ -28,17 +28,24 @@ test('session survives restart, uses unique request IDs and handles provider exp
     }
     if (req.url.startsWith('/GetHome?')) {
       const first = req.url.endsWith('=123') && routes.filter((route) => route === req.url).length === 1;
-      const HN = req.url.endsWith('=123') ? '  Cottage  ' : 'Town house';
+      const HN = req.url.endsWith('=123') ? '  Cottage  ' : 'H0002975';
       res.end(JSON.stringify({ D: first ? {} : { H: { HN, HA1: 'private address' } } }));
       return;
     }
     res.end(JSON.stringify(req.url === '/LoginRequest'
-      ? { RI: '1', D: { JT: 'mock-provider-secret', SI: 42, UI: 100, GD: [{ GMI: 123, LI: 'Original label' }, { GMI: 456 }] } }
+      ? { RI: '1', D: { JT: 'mock-provider-secret', SI: 42, UI: 100, GD: [{ GMI: 123, LI: 'Original label' }, { GMI: 456, SN: 'H0002975' }] } }
       : { D: true }));
   });
   const ws = new WebSocketServer({ server: provider });
   ws.on('connection', (socket) => socket.on('message', (message) => {
     const { I, P } = JSON.parse(message);
+    if (P[0].HI === 17) {
+      assert.equal(P.length, 1);
+      assert.equal(P[0].SI, 11);
+      ids.push(I);
+      socket.send(JSON.stringify(P[0].GMI === 123 ? { I, R: { N: ' New home ' } } : { I, E: { D: { EC: 2 } } }));
+      return;
+    }
     ids.push(I);
     assert.equal(P[0].GMI, 123);
     const R = P[0].HI === 49 ? [{ CN: 1, ZNM: 'Kitchen' }] : { V: [{ I: 1, V: [{ I: 2, V: 195 }] }] };
@@ -85,7 +92,7 @@ test('session survives restart, uses unique request IDs and handles provider exp
   const credentials = { email: 'test@example.org', password: 'test-only' };
   const login = await request('/auth/login', credentials);
   token = login.appSessionToken;
-  assert.deepEqual(login.systems.map((s) => s.name), ['Original label', 'Town house']);
+  assert.deepEqual(login.systems.map((s) => s.name), ['Original label', null]);
   assert.equal(login.systems[0].serialNumber, 'serial');
   assert.ok(token);
   assert.equal((await request('/systems/select', { gatewayId: '123' })).ok, true);
@@ -97,17 +104,29 @@ test('session survives restart, uses unique request IDs and handles provider exp
   await start();
   const restored = await request('/systems');
   assert.equal(restored.selectedGatewayId, '123');
-  assert.deepEqual(restored.systems.map((s) => s.name), ['Cottage', 'Town house']);
+  assert.deepEqual(restored.systems.map((s) => s.name), ['Cottage', null]);
   assert.equal(JSON.stringify(restored).includes('private address'), false);
   assert.deepEqual(await request('/systems'), restored);
   const [, state] = await Promise.all([request('/devices'), request('/state')]);
   assert.equal(state.stateByDeviceId[1].currentTemp, 19.5);
   assert.deepEqual(ids.sort(), ['42-1', '42-2', '42-3', '42-4', '42-5', '42-6']);
   assert.deepEqual(routes, ['/LoginRequest', '/GetInstallations', '/GetHome?GatewayMACID=123', '/GetHome?GatewayMACID=456', '/GetHome?GatewayMACID=123']);
+  const nameFor = (id) => request('/systems/name?gatewayId=' + id);
+  assert.equal((await nameFor(999)).status, 404);
+  assert.equal((await nameFor(123)).name, 'New home');
+  assert.equal((await nameFor(456)).name, null);
+  assert.equal((await nameFor(123)).name, 'New home');
+  assert.equal(ids.length, 8);
+  await stop();
+  await start();
+  const cached = await request('/systems');
+  assert.equal(cached.selectedGatewayId, '123');
+  assert.deepEqual(cached.systems.map((s) => s.name), ['New home', null]);
   assert.equal((await request('/auth/refresh', {})).status, 200);
   assert.equal((await request('/systems/name', { gatewayId: '999', name: 'Invalid' }, 'PUT')).status, 400);
   const renamed = await request('/systems/name', { gatewayId: '123', name: '  My home  ' }, 'PUT');
-  assert.deepEqual(renamed.systems.map((s) => s.name), ['My home', 'Town house']);
+  assert.deepEqual(renamed.systems.map((s) => s.name), ['My home', null]);
+  assert.equal((await nameFor(123)).name, 'My home');
   assert.equal((await request('/systems')).selectedGatewayId, '123');
   refreshStatus = 503;
   assert.equal((await request('/auth/refresh', {})).status, 502);
