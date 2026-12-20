@@ -51,15 +51,21 @@ Next step: replace stubs with real API/WS + DB implementation from `docs/migrati
 
 Workflow file: `.github/workflows/deploy-portainer-tailscale.yml`
 
-Set these GitHub repository secrets:
+Pushes to `main` and manual runs on `main` use GitHub OIDC to join Tailscale.
+Each run gets short-lived credentials. No reusable Tailscale auth key is needed.
 
-- `TAILSCALE_AUTHKEY`: reusable Tailscale auth key for CI
-- `PORTAINER_WEBHOOK_URL`: full Portainer stack webhook URL
-
-When you push to `main`/`master` (or run manually), the action:
-
-1. Joins your Tailscale network
-2. Calls the Portainer webhook to redeploy the stack
+1. In the Tailscale policy, define `tag:heating-deploy` with admin ownership.
+   Limit the tag to TCP port 9000 on the home server (100.104.198.91).
+   Check existing broad grants too, since grants are additive.
+2. Under [Trust credentials](https://console.tailscale.com/admin/settings/trust-credentials),
+   create an OpenID Connect credential with the GitHub Actions issuer, the
+   subject `repo:Edward-Price/heating-web-app:ref:refs/heads/main`, and write
+   access to Auth Keys scoped to `tag:heating-deploy`.
+3. Set GitHub Actions repository variables `TS_OAUTH_CLIENT_ID` and `TS_AUDIENCE`
+   from the generated Client ID and Audience. Keep the existing
+   `PORTAINER_WEBHOOK_URL` repository secret.
+4. Verify a run reaches Portainer and the new build is running before removing
+   the obsolete `TAILSCALE_AUTHKEY` secret.
 
 ## Web Caching Policy (No PWA / No Service Worker)
 

@@ -2,9 +2,7 @@ name: Deploy via Portainer (Tailscale)
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -13,31 +11,44 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    env:
+      HOMESERVER_TS_IP: "100.104.198.91"
     steps:
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v3
+      - name: Check Tailscale identity configuration
+        if: vars.TS_OAUTH_CLIENT_ID == '' || vars.TS_AUDIENCE == ''
+        run: |
+          echo "::error::Set the TS_OAUTH_CLIENT_ID and TS_AUDIENCE repository variables."
+          exit 1
+
+      - name: Connect to Tailscale with GitHub OIDC
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          oauth-client-id: ${{ vars.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:heating-deploy
+          timeout: 30s
+          retry: 2
+
+      - name: Check Portainer connectivity
+        run: |
+          curl --fail --silent --show-error --output /dev/null \
+            --connect-timeout 5 --max-time 10 --retry 2 --retry-all-errors \
+            "http://$HOMESERVER_TS_IP:9000/api/status"
 
       - name: Trigger Portainer stack webhook
         env:
           PORTAINER_WEBHOOK_URL: ${{ secrets.PORTAINER_WEBHOOK_URL }}
-          # Stable Tailscale IP for the homeserver. We use the raw tailnet IP
-          # (not MagicDNS) because GitHub-hosted runners cannot reliably resolve
-          # *.ts.net hostnames, which caused "Could not resolve host".
-          HOMESERVER_TS_IP: "100.104.198.91"
         run: |
           if [ -z "$PORTAINER_WEBHOOK_URL" ]; then
-            echo "Missing PORTAINER_WEBHOOK_URL secret"
+            echo "::error::Missing PORTAINER_WEBHOOK_URL secret"
             exit 1
           fi
-
           PORTAINER_WEBHOOK_URL="${PORTAINER_WEBHOOK_URL//homeserver/$HOMESERVER_TS_IP}"
-          # Give Tailscale a moment to establish the route to the homeserver.
-          tailscale ping --timeout=10s "$HOMESERVER_TS_IP" >/dev/null 2>&1 || true
-          curl --fail --show-error --silent \
-            -X POST \
-            "$PORTAINER_WEBHOOK_URL"
+          curl --fail --show-error --silent --output /dev/null \
+            --connect-timeout 10 --max-time 120 -X POST "$PORTAINER_WEBHOOK_URL"
           echo "Portainer deploy webhook triggered successfully."
