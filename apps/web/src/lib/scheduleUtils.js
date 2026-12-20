@@ -77,13 +77,29 @@ function sortedPeriods(day) {
     .sort((a, b) => a.start - b.start);
 }
 
+// Midnight continues the last setting. Keep this interval out of the editor
+// and saved schedule so it never becomes a new timer on the gateway.
+export function getDisplayPeriods(week, dayIndex) {
+  const periods = sortedPeriods(week[dayIndex]);
+  const firstStart = periods[0]?.start ?? 24;
+  if (firstStart <= 0) return periods;
+
+  for (let offset = 1; offset <= 7; offset++) {
+    const previous = sortedPeriods(week[(dayIndex + 7 - offset) % 7]).at(-1);
+    if (previous) {
+      return [{ start: 0, end: firstStart, temp: previous.temp }, ...periods];
+    }
+  }
+  return periods;
+}
+
 // Finds the next point where the scheduled temperature changes, looking up to a week ahead.
 // `week` is indexed Monday (0) to Sunday (6), with period start/end in hours.
 export function getNextScheduleChange(week, now = new Date()) {
   if (!Array.isArray(week) || week.length !== 7) return null;
   const todayIndex = (now.getDay() + 6) % 7;
   const nowHour = now.getHours() + now.getMinutes() / 60;
-  const todayPeriods = sortedPeriods(week[todayIndex]);
+  const todayPeriods = getDisplayPeriods(week, todayIndex);
   const activePeriod = todayPeriods.find((period) => period.start <= nowHour && nowHour < period.end);
   if (!activePeriod) return null;
 

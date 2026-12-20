@@ -3,7 +3,7 @@ import { Copy, Minus, Plus, Trash2, X } from 'lucide-react';
 import AppMenuDrawer from '../components/layout/AppMenuDrawer';
 import ScreenHeader from '../components/layout/ScreenHeader';
 import { SectionCard, Segmented } from '../components/ui/surface';
-import { WEEK_DAYS, formatHour, formatScheduleValue, getScheduleValueColor } from '../lib/scheduleUtils';
+import { WEEK_DAYS, formatHour, formatScheduleValue, getDisplayPeriods, getScheduleValueColor } from '../lib/scheduleUtils';
 
 const STEP_HOURS = 10 / 60;
 const MIN_TEMP = 5;
@@ -35,9 +35,9 @@ function nowHour() {
 function DayBar({ periods, binaryMode, marker = null, className = 'h-7' }) {
   return (
     <div className={`relative w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800 ${className}`}>
-      {periods.map(({ period, originalIndex }) => (
+      {periods.map((period, index) => (
         <span
-          key={`${originalIndex}-${period.start}`}
+          key={`${index}-${period.start}`}
           className="absolute inset-y-0 border-r border-white/70 last:border-r-0 dark:border-slate-900/60"
           style={{
             left: `${(period.start / 24) * 100}%`,
@@ -104,8 +104,7 @@ export default function ScheduleScreen({
   const dayName = WEEK_DAYS[dayIndex];
 
   const week = scheduleZoneId !== null ? getZoneSchedule(scheduleZoneId) : [];
-  const sortedWeek = useMemo(() => week.map((day) => sortWithIndex(day.periods)), [week]);
-  const dayPeriods = sortedWeek[dayIndex] || [];
+  const dayPeriods = useMemo(() => sortWithIndex(week[dayIndex]?.periods), [week, dayIndex]);
 
   useEffect(() => {
     setHighlightStart(null);
@@ -195,7 +194,7 @@ export default function ScheduleScreen({
                       <span className={`w-9 shrink-0 text-sm font-semibold ${isToday ? 'text-orange-500' : 'text-foreground'}`}>
                         {day.slice(0, 3)}
                       </span>
-                      <DayBar periods={sortedWeek[idx] || []} binaryMode={scheduleIsBinary} marker={isToday ? nowHour() : null} />
+                      <DayBar periods={getDisplayPeriods(week, idx)} binaryMode={scheduleIsBinary} marker={isToday ? nowHour() : null} />
                     </button>
                   );
                 })}
