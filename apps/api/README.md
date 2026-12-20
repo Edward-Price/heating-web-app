@@ -33,6 +33,21 @@ the API restores the selected gateway. Signing out clears the snapshot.
 Run the isolated restart and provider tests with `node --test apps/api/test/session.test.js`
 from the repository root.
 
+## Gateway request frequency
+
+The dashboard and stats collector share successful reads in memory for each account
+and gateway. State is reusable for 60 seconds, schedules for 30 minutes per zone,
+and devices and gateway names for 24 hours. Restarting the API clears this cache.
+The collector still runs every 15 minutes by default and records the original read time.
+
+Pulling down on Home or Stats requests `GET /state?fresh=1`. This skips the cache
+and automatic timeout cooldown, joining an in-flight read if one exists. Stats also
+reloads its chart data from SQLite. Heating commands take priority over queued
+background requests. Successful edits invalidate affected cached data.
+
+After provider timeouts, automatic requests for that gateway back off for 15, 30,
+60 and then 120 seconds. These are app settings, not published Beanbag limits.
+
 ## Node version
 
 Use Node 20 from repo root:

@@ -41,6 +41,7 @@ const {
   getUserInformation,
   getUserList,
 } = require('./providerClient');
+const { readGateway, invalidate, GatewayPaused } = require('./gatewayReads');
 const { sendJson, readJson } = require('./http');
 const { connectionErrorMessage, providerReadErrorMessage } = require('./providerErrors');
 const { appendSnapshot, queryZoneSeries } = require('./statsStore');
@@ -289,6 +290,21 @@ function parseState(providerResponse) {
   return byDeviceId;
 }
 
+class ReadFailed extends Error {}
+
+function readDashboardPart({ providerSession, seqState }, part, fresh = false) {
+  return readGateway(providerSession, seqState, part, async (state) => {
+    const devices = part === 'devices';
+    const response = await (devices ? getDevices : getState)(providerSession, state);
+    const error = extractProviderError(response);
+    if (error) throw new ReadFailed(providerReadErrorMessage(part, error));
+    const result = devices ? parseDevices(response) : parseState(response);
+    if (!Object.keys(result).length) throw new ReadFailed('No heating data received.');
+    // Do not expose another session's WebSocket envelope through the shared cache.
+    return { [devices ? 'devices' : 'stateByDeviceId']: result, providerResponse: { R: extractResponsePayload(response) } };
+  }, fresh);
+}
+
 async function runStatsCollectorTick() {
   if (!STATS_PROVIDER_EMAIL || !STATS_PROVIDER_PASSWORD) {
     return;
@@ -304,13 +320,8 @@ async function runStatsCollectorTick() {
       console.log('[api][stats] collector logged in');
     }
 
-    const devicesResponse = await getDevices(collectorState.providerSession, collectorState.seqState);
-    const stateResponse = await getState(collectorState.providerSession, collectorState.seqState);
-    if (extractProviderError(devicesResponse) || extractProviderError(stateResponse)) {
-      throw new Error('Provider rejected stats collection request');
-    }
-    const devices = parseDevices(devicesResponse);
-    const stateByDeviceId = parseState(stateResponse);
+    const { data: { devices } } = await readDashboardPart(collectorState, 'devices');
+    const { data: { stateByDeviceId }, at } = await readDashboardPart(collectorState, 'state');
 
     const points = devices
       .filter((d) => d && (d.type === 'zone' || d.type === 'hotWater'))
@@ -327,15 +338,16 @@ async function runStatsCollectorTick() {
       .filter((p) => Number.isFinite(Number(p.currentTemp)) || Number.isFinite(Number(p.targetTemp)));
 
     const inserted = appendSnapshot({
-      collectedAt: new Date().toISOString(),
+      collectedAt: new Date(at).toISOString(),
       points,
     });
 
     if (!inserted) throw new Error('Provider returned no temperature readings for stats collection');
-    collectorState.lastCollectedAt = new Date().toISOString();
+    collectorState.lastCollectedAt = new Date(at).toISOString();
     collectorState.failed = false;
     console.log(`[api][stats] collector wrote ${inserted} points`);
   } catch (err) {
+    if (err instanceof GatewayPaused) return;
     collectorState.failed = true;
     collectorState.providerSession = null;
     collectorState.seqState = { sequence: 0 };
@@ -800,17 +812,22 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (!getSystemName(provider.userId, gatewayId) &&
-          (!system.metadataAt || Date.now() - system.metadataAt > 15 * 60000)) {
-        const reply = await getDeviceMetadata(provider, auth.session.seqState, gatewayId);
-        const metadata = extractResponsePayload(reply);
+          (!system.metadataAt || Date.now() - system.metadataAt > 86400000)) {
+        const { data: metadata, at } = await readGateway({ ...provider, gatewayId }, auth.session.seqState,
+          'name', async (state) => {
+            const reply = await getDeviceMetadata(provider, state, gatewayId);
+            const value = extractResponsePayload(reply);
+            if (!reply.E && value && Object.hasOwn(value, 'N')) return { N: value.N };
+            return undefined;
+          });
         // A failed read says nothing about the name. An explicit blank clears it.
-        if (!reply.E && metadata && Object.hasOwn(metadata, 'N')) {
+        if (metadata) {
           const current = requireSession(req, res);
           if (!current) return;
           const latest = current.session.providerSession;
           const target = latest.systems.find((s) => s.gatewayId === gatewayId);
           target.deviceName = typeof metadata.N === 'string' ? metadata.N.trim() : null;
-          target.metadataAt = Date.now();
+          target.metadataAt = at;
           saveSession(auth.token, latest);
           system.deviceName = target.deviceName;
         }
@@ -861,43 +878,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'GET' && pathOnly === '/devices') {
+    if (req.method === 'GET' && (pathOnly === '/devices' || pathOnly === '/state')) {
       const auth = requireSession(req, res);
       if (!auth) return;
-
-      const providerResponse = await getDevices(auth.session.providerSession, auth.session.seqState);
-      const providerError = extractProviderError(providerResponse);
-      if (providerError) {
-        console.warn('[api][devices] provider rejected read', providerError);
-        sendJson(res, 502, {
-          ok: false,
-          error: providerReadErrorMessage('devices', providerError),
-          providerResponse,
-        });
-        return;
-      }
-      const devices = parseDevices(providerResponse);
-      sendJson(res, 200, { ok: true, devices, providerResponse });
-      return;
-    }
-
-    if (req.method === 'GET' && pathOnly === '/state') {
-      const auth = requireSession(req, res);
-      if (!auth) return;
-
-      const providerResponse = await getState(auth.session.providerSession, auth.session.seqState);
-      const providerError = extractProviderError(providerResponse);
-      if (providerError) {
-        console.warn('[api][state] provider rejected read', providerError);
-        sendJson(res, 502, {
-          ok: false,
-          error: providerReadErrorMessage('state', providerError),
-          providerResponse,
-        });
-        return;
-      }
-      const stateByDeviceId = parseState(providerResponse);
-      sendJson(res, 200, { ok: true, stateByDeviceId, providerResponse });
+      const { data, at } = await readDashboardPart(auth.session, pathOnly.slice(1), searchParams.get('fresh') === '1');
+      sendJson(res, 200, { ok: true, ...data, fetchedAt: at });
       return;
     }
 
@@ -924,6 +909,7 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
+      invalidate(auth.session.providerSession, 'state');
       sendJson(res, 200, { ok: true, providerResponse });
       return;
     }
@@ -934,19 +920,14 @@ const server = http.createServer(async (req, res) => {
       if (!auth) return;
 
       const zoneId = Number(zoneScheduleMatch[1]);
-      const providerResponse = await getZoneSchedule(auth.session.providerSession, auth.session.seqState, zoneId);
-      const parsed = parseSchedule(providerResponse);
-      if (extractProviderError(providerResponse) || parsed.week.length !== 7) {
-        sendJson(res, 502, { ok: false, error: 'Provider schedule unavailable' });
-        return;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        zoneId,
-        scheduleId: parsed.scheduleId,
-        week: parsed.week,
-        providerResponse,
+      const { providerSession, seqState } = auth.session;
+      const { data, at } = await readGateway(providerSession, seqState, `schedule:${zoneId}`, async (state) => {
+        const response = await getZoneSchedule(providerSession, state, zoneId);
+        const parsed = parseSchedule(response);
+        if (extractProviderError(response) || parsed.week.length !== 7) throw new ReadFailed('Provider schedule unavailable');
+        return { scheduleId: parsed.scheduleId, week: parsed.week, providerResponse: { R: extractResponsePayload(response) } };
       });
+      sendJson(res, 200, { ok: true, zoneId, ...data, fetchedAt: at });
       return;
     }
 
@@ -1033,6 +1014,8 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      invalidate(auth.session.providerSession, `schedule:${zoneId}`);
+      invalidate(auth.session.providerSession, 'state');
       let parsed = { scheduleId, week };
       try {
         const updatedProviderResponse = await getZoneSchedule(auth.session.providerSession, auth.session.seqState, zoneId);
@@ -1074,6 +1057,7 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
+      invalidate(auth.session.providerSession, 'state');
       sendJson(res, 200, { ok: true, providerResponse });
       return;
     }
@@ -1102,7 +1086,11 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 401, { ok: false, error: 'Session expired' });
       return;
     }
-    if (err instanceof RefreshFailed) {
+    if (err instanceof GatewayPaused) {
+      sendJson(res, 503, { ok: false, error: err.message });
+      return;
+    }
+    if (err instanceof RefreshFailed || err instanceof ReadFailed) {
       sendJson(res, 502, { ok: false, error: err.message });
       return;
     }

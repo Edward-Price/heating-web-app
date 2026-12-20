@@ -160,13 +160,27 @@ const requestQueues = new Map();
 
 // Renewal rotates the bearer token. Queue it with socket operations, including
 // operations from other HTTP requests that restored the same SQLite session.
-function queueProviderOperation(providerSession, state, operation) {
+function queueProviderOperation(providerSession, state, operation, priority = 2) {
   const key = state.queueKey || providerSession;
-  const previous = requestQueues.get(key) || Promise.resolve();
-  const pending = previous.catch(() => {}).then(operation);
-  requestQueues.set(key, pending);
-  return pending.finally(() => {
-    if (requestQueues.get(key) === pending) requestQueues.delete(key);
+  let queue = requestQueues.get(key);
+  const first = !queue;
+  if (first) {
+    queue = [];
+    requestQueues.set(key, queue);
+  }
+  // Never interrupt an active operation. Preserve FIFO within each priority.
+  async function drain() {
+    while (queue.length) {
+      const job = queue.shift();
+      try { job.resolve(await job.operation()); }
+      catch (error) { job.reject(error); }
+    }
+    requestQueues.delete(key);
+  }
+  return new Promise((resolve, reject) => {
+    queue.push({ operation, priority, resolve, reject });
+    queue.sort((a, b) => b.priority - a.priority);
+    if (first) void drain();
   });
 }
 
@@ -174,6 +188,7 @@ function sendProviderRequest(providerSession, state, options) {
   // Keep the requested gateway, but obtain credentials only when our turn starts.
   const gatewayId = providerSession.gatewayId;
   return queueProviderOperation(providerSession, state, async () => {
+    state.beforeRead?.();
     async function send() {
       const current = state.current ? state.current() : providerSession;
       const requestSession = { ...current, gatewayId };
@@ -188,13 +203,14 @@ function sendProviderRequest(providerSession, state, options) {
     try {
       return await send();
     } catch (error) {
+      if (error.message?.includes('WS request timeout')) state.onTimeout?.();
       // Beanbag closes sockets using an old token with 4001/856. Recover
       // inside the queue and replay only a read, never a heating command.
       if (!options.readOnly || !state.renew || error.closeCode !== 4001 || error.closeReason !== '856') throw error;
       await state.renew();
       return send();
     }
-  });
+  }, state.priority ?? 2);
 }
 
 async function sendProviderRequestNow(providerSession, state, { SI, HI, payload, timeoutMs = 12000 }) {

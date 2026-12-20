@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+export const retryDelay = (attempt) => Math.min(15000 * 2 ** attempt, 120000);
+
 const CACHE = 'heating-dashboard-v1';
 const EMPTY = { devices: [], stateByDeviceId: {}, connectionState: 'disconnected', notice: '' };
 
@@ -33,7 +35,7 @@ function complete(devices, state) {
 export function useDashboard(gatewayId, apiGet) {
   const [view, setView] = useState(EMPTY);
   const refresh = useRef(null);
-  const loadDashboard = useCallback(() => refresh.current?.(), []);
+  const loadDashboard = useCallback((mode = 'auto') => refresh.current?.(mode), []);
 
   useEffect(() => {
     if (!gatewayId) {
@@ -64,19 +66,20 @@ export function useDashboard(gatewayId, apiGet) {
       setView({ gatewayId, devices, stateByDeviceId, connectionState, lastRefreshedAt: savedAt, notice: notice.trim() });
     }
 
-    async function read() {
+    async function read(force) {
       clearTimeout(retryTimer);
       publish('loading');
       const results = await Promise.allSettled([
-        needDevices && apiGet('/devices').then((data) => {
+        needDevices && apiGet(force && !devices.length ? '/devices?fresh=1' : '/devices').then((data) => {
           if (stopped || !data.devices?.length) return;
           devices = data.devices.map(({ id, name, type }) => ({ id, name, type }));
           needDevices = false;
           publish('loading');
         }),
-        needState && apiGet('/state').then((data) => {
+        needState && apiGet(force ? '/state?fresh=1' : '/state').then((data) => {
           if (stopped || !Object.keys(data.stateByDeviceId || {}).length) return;
           stateByDeviceId = data.stateByDeviceId;
+          savedAt = data.fetchedAt || Date.now();
           needState = false;
           publish('loading');
         }),
@@ -88,11 +91,10 @@ export function useDashboard(gatewayId, apiGet) {
         publish('error');
         retryTimer = setTimeout(() => {
           if (!document.hidden) run();
-        }, Math.min(3000 * 2 ** failures++, 60000));
+        }, retryDelay(failures++));
         return;
       }
       failures = 0;
-      savedAt = Date.now();
       publish('connected');
       try {
         localStorage.setItem(CACHE, JSON.stringify({ gatewayId, devices, stateByDeviceId, savedAt }));
@@ -101,18 +103,21 @@ export function useDashboard(gatewayId, apiGet) {
       }
     }
 
-    function run() {
-      running = read().finally(() => { running = null; });
+    function run(force = false) {
+      running = read(force).finally(() => { running = null; });
       return running;
     }
 
-    refresh.current = async () => {
-      // A write during startup needs a read after the in-flight request.
+    refresh.current = async (mode) => {
+      // Only changes made during a read need another request after it completes.
+      if (running && mode !== 'afterWrite') return running;
       if (running) await running;
       if (stopped || running) return running;
-      needDevices = needState = true;
-      failures = 0;
-      return run();
+      if (mode === 'auto' && !needDevices && !needState && Date.now() - savedAt < 60000) return;
+      needDevices = mode === 'auto' || !devices.length;
+      needState = true;
+      if (mode !== 'auto') failures = 0;
+      return run(mode !== 'auto');
     };
     run();
     return () => {

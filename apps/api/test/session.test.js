@@ -152,7 +152,17 @@ test('session survives restart, uses unique request IDs and handles provider exp
   assert.equal((await nameFor(456)).status, 200);
   assert.equal(invalidSockets, 1);
   assert.equal(rotations, 2);
+  const initialRead = await request('/state');
+  assert.equal(initialRead.status, 200);
+  const count = ids.length;
+  assert.equal((await request('/state')).fetchedAt, initialRead.fetchedAt);
+  assert.equal((await request('/devices')).status, 200);
+  assert.equal(ids.length, count, 'automatic reopen uses cached state and devices');
+  assert.equal((await request('/state?fresh=1')).status, 200);
+  assert.equal(ids.length, count + 2, 'manual pull sends a keepalive and a state read');
+  assert.equal((await request('/zones/1/target-temp', { targetTemp: 20 })).status, 200);
   assert.equal((await request('/state')).status, 200);
+  assert.equal(ids.length, count + 5, 'write invalidates the state cache');
   assert.equal((await request('/systems/name', { gatewayId: '999', name: 'Invalid' }, 'PUT')).status, 400);
   const renamed = await request('/systems/name', { gatewayId: '123', name: '  My home  ' }, 'PUT');
   assert.deepEqual(renamed.systems.map((s) => s.name), ['My home', null]);

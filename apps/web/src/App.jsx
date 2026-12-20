@@ -1,4 +1,4 @@
-import { clearDashboardCache, useDashboard } from './lib/useDashboard';
+import { clearDashboardCache, retryDelay, useDashboard } from './lib/useDashboard';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, CalendarDays, House } from 'lucide-react';
 import { Button } from './components/ui/button';
@@ -134,6 +134,7 @@ export default function App() {
   const [layoutCopyStatus, setLayoutCopyStatus] = useState('');
   const currentToken = useRef(sessionToken);
   const [systemsAttempt, setSystemsAttempt] = useState(0);
+  const scheduleReadAt = useRef(new Map());
   const [scheduleRefresh, setScheduleRefresh] = useState(0);
   const [scheduleUnavailable, setScheduleUnavailable] = useState({});
   const dialPointerIdRef = useRef(null);
@@ -160,6 +161,7 @@ export default function App() {
     setScheduleByZone({});
     setSavedScheduleByZone({});
     setHomeScheduleByZone({});
+    scheduleReadAt.current.clear();
     setScheduleIdByZone({});
     setScheduleLoadingByZone({});
     setScheduleSavingByZone({});
@@ -182,6 +184,11 @@ export default function App() {
       headers: authHeaders(),
       signal: AbortSignal.timeout(path === '/systems' || path === '/auth/refresh' ? 18000 : 60000),
       body: method === 'GET' ? undefined : JSON.stringify(body || {}),
+    }).catch((err) => {
+      if (err instanceof TypeError || err.name === 'TimeoutError') {
+        throw new Error('Cannot reach the home server. Check your network or Tailscale.');
+      }
+      throw err;
     });
     if (sessionToken !== currentToken.current) throw new Error('Unauthorized');
     return readApiResponse(res, clearClientSession);
@@ -211,8 +218,8 @@ export default function App() {
         setStatus(result.selectedGatewayId ? '' : 'Choose a heating system.');
       }).catch((err) => {
         if (stopped || err.message === 'Unauthorized') return;
-        setStatus('System load failed. Retrying…');
-        timer = setTimeout(loadSystems, Math.min(3000 * 2 ** systemsAttempt, 60000));
+        setStatus(`System load failed. ${err.message} Retrying…`);
+        timer = setTimeout(loadSystems, retryDelay(systemsAttempt));
       }).finally(() => {
         if (!stopped) setSystemsLoading(false);
       });
@@ -244,7 +251,7 @@ export default function App() {
         }
       }
       if (!stopped && failed.length && attempt < 3) {
-        retry = setTimeout(() => refreshNames(failed, attempt + 1), 3000 * 2 ** attempt);
+        retry = setTimeout(() => refreshNames(failed, attempt + 1), retryDelay(attempt));
       }
     }
     void refreshNames(JSON.parse(visibleGateways));
@@ -361,7 +368,7 @@ export default function App() {
     if (!sessionToken) return;
     let lastRefresh = Date.now();
     function renew() {
-      if (document.hidden || Date.now() - lastRefresh < 30000) return;
+      if (document.hidden || Date.now() - lastRefresh < 5 * 60000) return;
       lastRefresh = Date.now();
       // Only a confirmed 401 should end the session on a flaky connection.
       apiPost('/auth/refresh').catch(() => {});
@@ -471,6 +478,7 @@ export default function App() {
       setScheduleByZone({});
       setSavedScheduleByZone({});
       setHomeScheduleByZone({});
+      scheduleReadAt.current.clear();
       setScheduleIdByZone({});
       setStatsConfigByZone({});
       setStatsSeriesByZone({});
@@ -492,6 +500,7 @@ export default function App() {
     setSelectedSystemId(null);
     setSelectedZoneId(null);
     setHomeScheduleByZone({});
+    scheduleReadAt.current.clear();
     setActiveTab('home');
     setStatus('Choose a heating system.');
   }
@@ -500,7 +509,7 @@ export default function App() {
     try {
       setStatus(`Setting ${temp.toFixed(1)}°C...`);
       await apiPost(`/zones/${zoneId}/target-temp`, { targetTemp: Number(temp) });
-      await loadDashboard();
+      await loadDashboard('afterWrite');
       setStatus(`Target updated to ${temp.toFixed(1)}°C.`);
     } catch (err) {
       setStatus(`Zone write failed: ${String(err.message || err)}`);
@@ -520,7 +529,7 @@ export default function App() {
         else next[key] = { startedAt, endsAt: startedAt + minutes * 60000 };
         return next;
       });
-      await loadDashboard();
+      await loadDashboard('afterWrite');
       setStatus('');
     } catch (err) {
       setStatus(`Hot water write failed: ${String(err.message || err)}`);
@@ -592,18 +601,20 @@ export default function App() {
     let stopped = false;
     const timers = new Map();
     async function readSchedule(key, attempt = 0) {
-      if (stopped || (attempt && document.hidden)) return;
+      if (stopped || document.hidden) return;
+      if (Date.now() - (scheduleReadAt.current.get(key) || 0) < 30 * 60000) return;
       try {
         const res = await apiGet(`/zones/${key}/schedule`);
         if (stopped) return;
         if (!Array.isArray(res.week) || res.week.length !== 7) throw new Error('Missing schedule');
         const week = normalizeScheduleWeekPayload(res.week);
+        scheduleReadAt.current.set(key, res.fetchedAt || Date.now());
         setHomeScheduleByZone((prev) => ({ ...prev, [key]: week }));
         setScheduleUnavailable((prev) => ({ ...prev, [key]: false }));
       } catch (err) {
         if (stopped || err.message === 'Unauthorized') return;
         setScheduleUnavailable((prev) => ({ ...prev, [key]: true }));
-        timers.set(key, setTimeout(() => readSchedule(key, attempt + 1), Math.min(5000 * 2 ** attempt, 60000)));
+        timers.set(key, setTimeout(() => readSchedule(key, attempt + 1), retryDelay(attempt)));
       }
     }
     setScheduleUnavailable({});
@@ -862,6 +873,8 @@ export default function App() {
       const week = normalizeScheduleWeekPayload(res.week);
       setScheduleByZone((prev) => ({ ...prev, [zoneKey]: week }));
       setSavedScheduleByZone((prev) => ({ ...prev, [zoneKey]: week }));
+      scheduleReadAt.current.set(zoneKey, res.fetchedAt || Date.now());
+      setHomeScheduleByZone((prev) => ({ ...prev, [zoneKey]: week }));
       setScheduleIdByZone((prev) => ({ ...prev, [zoneKey]: Number(res.scheduleId) || null }));
       setStatus('');
     } catch (err) {
@@ -904,6 +917,7 @@ export default function App() {
       const normalizedWeek = normalizeScheduleWeekPayload(res.week);
       setScheduleByZone((prev) => ({ ...prev, [zoneKey]: normalizedWeek }));
       setSavedScheduleByZone((prev) => ({ ...prev, [zoneKey]: normalizedWeek }));
+      scheduleReadAt.current.set(zoneKey, Date.now());
       setHomeScheduleByZone((prev) => ({ ...prev, [zoneKey]: normalizedWeek }));
       setScheduleIdByZone((prev) => ({ ...prev, [zoneKey]: Number(res.scheduleId) || prev[zoneKey] || null }));
       showScheduleNotice(zoneId, dayIndex, 'saved', 'Schedule saved.', 2200);
@@ -1019,8 +1033,7 @@ export default function App() {
     if (isRefreshing) return;
     setIsRefreshing(true);
     try {
-      await loadDashboard();
-      setScheduleRefresh((n) => n + 1);
+      await loadDashboard('manual');
     } finally {
       setIsRefreshing(false);
     }
@@ -1030,7 +1043,7 @@ export default function App() {
     if (isStatsRefreshing) return;
     setIsStatsRefreshing(true);
     try {
-      await loadDashboard();
+      await loadDashboard('manual');
       await Promise.all(
         zones.map((zone) => {
           const key = String(zone.id);
@@ -1413,7 +1426,7 @@ export default function App() {
         ringDashOffset={ringDashOffset}
         isErrorStatus={isErrorStatus || connectionState === 'error'}
         isDashboardLoading={isDashboardLoading}
-        onRetryLoad={() => void loadDashboard()}
+        onRetryLoad={() => void loadDashboard('manual')}
         zones={zones}
         formatTemperature={formatTemperature}
         hotWater={hotWater}
